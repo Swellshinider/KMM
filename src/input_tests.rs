@@ -1,0 +1,350 @@
+use super::*;
+use crate::test_support::{Event, FakeMouse};
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_input_thread_uses_physical_coordinates() {
+    use windows_sys::Win32::UI::HiDpi::{
+        AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        GetThreadDpiAwarenessContext,
+    };
+    let (client, _worker) = MouseClient::spawn(|| {
+        use_physical_pixels()?;
+        // SAFETY: queries only the current thread's DPI context and compares documented handles.
+        assert_ne!(
+            unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetThreadDpiAwarenessContext(),
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                )
+            },
+            0
+        );
+        Ok(FakeMouse::new().0)
+    })
+    .unwrap();
+    client
+        .execute(Operation::Position, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn invalid_operations_emit_no_input() {
+    let (mut mouse, state) = FakeMouse::new();
+    for operation in [
+        Operation::Move {
+            x: -1,
+            y: 0,
+            duration_ms: None,
+        },
+        Operation::Move {
+            x: 1000,
+            y: 0,
+            duration_ms: None,
+        },
+        Operation::Move {
+            x: 100,
+            y: 100,
+            duration_ms: Some(0),
+        },
+        Operation::Move {
+            x: 100,
+            y: 100,
+            duration_ms: Some(5001),
+        },
+        Operation::Scroll {
+            amount: i32::MAX,
+            axis: Axis::Vertical,
+        },
+        Operation::Scroll {
+            amount: i32::MIN,
+            axis: Axis::Vertical,
+        },
+    ] {
+        assert!(perform(&mut mouse, operation, || false).is_err());
+    }
+    state.lock().unwrap().position = (-100, 100);
+    for operation in [
+        Operation::Move {
+            x: 100,
+            y: 100,
+            duration_ms: None,
+        },
+        Operation::Click(Button::Left),
+        Operation::Scroll {
+            amount: 1,
+            axis: Axis::Vertical,
+        },
+    ] {
+        assert!(perform(&mut mouse, operation, || false).is_err());
+    }
+    assert_eq!(
+        perform(&mut mouse, Operation::Position, || false)
+            .unwrap()
+            .x,
+        -100
+    );
+    state.lock().unwrap().display = (0, 800);
+    assert!(perform(&mut mouse, Operation::Position, || false).is_err());
+    assert!(state.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn same_position_and_zero_scroll_emit_no_input() {
+    let (mut mouse, state) = FakeMouse::new();
+    perform(
+        &mut mouse,
+        Operation::Move {
+            x: 100,
+            y: 100,
+            duration_ms: None,
+        },
+        || false,
+    )
+    .unwrap();
+    perform(
+        &mut mouse,
+        Operation::Scroll {
+            amount: 0,
+            axis: Axis::Horizontal,
+        },
+        || false,
+    )
+    .unwrap();
+    assert!(state.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn click_failure_attempts_release_and_returns_error() {
+    for failed_direction in [Direction::Press, Direction::Release] {
+        let (mut mouse, state) = FakeMouse::new();
+        state
+            .lock()
+            .unwrap()
+            .failures
+            .push(Event::Button(Button::Left, failed_direction));
+        assert!(perform(&mut mouse, Operation::Click(Button::Left), || false).is_err());
+        let events = &state.lock().unwrap().events;
+        assert_eq!(events[0], Event::Button(Button::Left, Direction::Press));
+        assert_eq!(events[1], Event::Button(Button::Left, Direction::Release));
+        assert_eq!(
+            events.last(),
+            Some(&Event::Button(Button::Left, Direction::Release))
+        );
+        assert_eq!(
+            events.len(),
+            if failed_direction == Direction::Release {
+                3
+            } else {
+                2
+            }
+        );
+    }
+}
+
+#[test]
+fn cancelled_request_emits_no_input() {
+    let (mut mouse, state) = FakeMouse::new();
+    assert!(perform(&mut mouse, Operation::Click(Button::Left), || true).is_err());
+    assert!(state.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn scrolling_stops_after_cancellation_or_a_partial_failure() {
+    let (mut mouse, state) = FakeMouse::new();
+    let operation = Operation::Scroll {
+        amount: -100,
+        axis: Axis::Vertical,
+    };
+    assert!(
+        perform(&mut mouse, operation, || !state
+            .lock()
+            .unwrap()
+            .events
+            .is_empty())
+        .unwrap_err()
+        .contains("cancelled")
+    );
+    assert_eq!(
+        state.lock().unwrap().events,
+        [Event::Scroll(-1, Axis::Vertical)]
+    );
+    let (mut mouse, state) = FakeMouse::new();
+    state
+        .lock()
+        .unwrap()
+        .failures
+        .push(Event::Scroll(-1, Axis::Vertical));
+    assert!(perform(&mut mouse, operation, || false).is_err());
+    assert_eq!(
+        state.lock().unwrap().events,
+        [Event::Scroll(-1, Axis::Vertical)]
+    );
+}
+
+#[tokio::test]
+async fn request_cancellation_stops_motion_between_updates() {
+    let (mut mouse, state) = FakeMouse::new();
+    let token = CancellationToken::new();
+    let cancelled = token.clone();
+    mouse.after_move = Some(Box::new(move || cancelled.cancel()));
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.execute(
+            Operation::Move {
+                x: 800,
+                y: 600,
+                duration_ms: Some(5000),
+            },
+            token,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("cancelled"));
+    let state = state.lock().unwrap();
+    assert_eq!(state.events.len(), 1);
+    assert_ne!(state.position, (800, 600));
+}
+
+#[tokio::test]
+async fn worker_serializes_motion_and_click() {
+    let (mut mouse, state) = FakeMouse::new();
+    let (started, ready) = oneshot::channel();
+    let mut started = Some(started);
+    mouse.after_move = Some(Box::new(move || {
+        if let Some(started) = started.take() {
+            let _ = started.send(());
+        }
+    }));
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let mover = client.clone();
+    let movement = tokio::spawn(async move {
+        mover
+            .execute(
+                Operation::Move {
+                    x: 500,
+                    y: 400,
+                    duration_ms: Some(100),
+                },
+                CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .execute(Operation::Click(Button::Right), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        movement.await.unwrap().unwrap(),
+        Position {
+            x: 500,
+            y: 400,
+            width: 1000,
+            height: 800
+        }
+    );
+    let events = &state.lock().unwrap().events;
+    let length = events.len();
+    assert_eq!(events[length - 3], Event::Move(500, 400));
+    assert_eq!(
+        events[length - 2],
+        Event::Button(Button::Right, Direction::Press)
+    );
+    assert_eq!(
+        events[length - 1],
+        Event::Button(Button::Right, Direction::Release)
+    );
+}
+
+#[tokio::test]
+async fn shutdown_stops_active_motion_and_discards_pending_input() {
+    let (mut mouse, state) = FakeMouse::new();
+    let (started, ready) = oneshot::channel();
+    let mut started = Some(started);
+    mouse.after_move = Some(Box::new(move || {
+        if let Some(started) = started.take() {
+            let _ = started.send(());
+        }
+    }));
+    let (client, worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let mover = client.clone();
+    let movement = tokio::spawn(async move {
+        mover
+            .execute(
+                Operation::Move {
+                    x: 800,
+                    y: 600,
+                    duration_ms: Some(5000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    let (reply, response) = oneshot::channel();
+    assert!(
+        client
+            .sender
+            .try_send(Request {
+                operation: Operation::Click(Button::Left),
+                cancelled: CancellationToken::new(),
+                reply
+            })
+            .is_ok()
+    );
+    drop(worker);
+    assert!(movement.await.unwrap().is_err());
+    assert!(response.await.is_err());
+    let state = state.lock().unwrap();
+    assert_ne!(state.position, (800, 600));
+    assert!(
+        state
+            .events
+            .iter()
+            .all(|event| matches!(event, Event::Move(_, _)))
+    );
+}
+
+#[tokio::test]
+async fn backend_initialization_and_input_errors_reach_caller() {
+    let (client, _worker) =
+        MouseClient::spawn(|| Err::<FakeMouse, _>("No desktop access".into())).unwrap();
+    assert_eq!(
+        client
+            .execute(Operation::Position, CancellationToken::new())
+            .await
+            .unwrap_err(),
+        "No desktop access"
+    );
+    let (mouse, state) = FakeMouse::new();
+    state
+        .lock()
+        .unwrap()
+        .failures
+        .push(Event::Scroll(1, Axis::Vertical));
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    assert!(
+        client
+            .execute(
+                Operation::Scroll {
+                    amount: 1,
+                    axis: Axis::Vertical
+                },
+                CancellationToken::new()
+            )
+            .await
+            .unwrap_err()
+            .contains("fake input failure")
+    );
+}

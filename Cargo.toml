@@ -1,0 +1,21 @@
+[package]
+name = "kernel-mouse-move"
+version = "0.1.0"
+edition = "2024"
+description = "A local MCP server for smooth mouse control"
+publish = false
+
+[dependencies]
+enigo = "0.6.1"
+rmcp = { version = "3.7.0", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_HiDpi"] }
+
+[dev-dependencies]
+rmcp = { version = "3.7.0", default-features = false, features = ["client"] }
+tokio = { version = "1", features = ["process", "io-util"] }

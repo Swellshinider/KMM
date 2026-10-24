@@ -1,0 +1,290 @@
+use std::time::Duration;
+
+use rmcp::{
+    ServiceExt,
+    model::CallToolRequestParams,
+    serde_json::{Value, json},
+};
+
+use super::*;
+use crate::test_support::{Event, FakeMouse};
+
+fn call(name: &'static str, arguments: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new(name).with_arguments(arguments.as_object().unwrap().clone())
+}
+
+#[tokio::test]
+async fn mcp_discovers_tools_and_executes_against_fake_input() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mouse, state) = FakeMouse::new();
+        let (mouse, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (server, client) = tokio::join!(
+            MouseServer::new(mouse).serve(server_io),
+            ().serve(client_io)
+        );
+        let mut server = server.unwrap();
+        let mut client = client.unwrap();
+        assert_eq!(
+            client
+                .peer_info()
+                .unwrap()
+                .server_info
+                .as_ref()
+                .unwrap()
+                .name,
+            "kernel-mouse-move"
+        );
+        let tools = client.list_all_tools().await.unwrap();
+        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "click_mouse",
+                "get_mouse_position",
+                "move_mouse",
+                "scroll_mouse"
+            ]
+        );
+        assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
+        let result = client
+            .call_tool(call("get_mouse_position", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"x":100,"y":100,"width":1000,"height":800}))
+        );
+        let wire = rmcp::serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["content"][0]["type"], "text");
+        let text: Value =
+            rmcp::serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(Some(text), result.structured_content);
+        let result = client
+            .call_tool(call(
+                "move_mouse",
+                json!({"x":500,"y":400,"duration_ms":100}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"x":500,"y":400,"width":1000,"height":800}))
+        );
+        for arguments in [
+            json!({}),
+            json!({"button":"right"}),
+            json!({"button":"middle"}),
+        ] {
+            let result = client
+                .call_tool(call("click_mouse", arguments))
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true));
+            assert_eq!(result.structured_content, Some(json!({"completed":true})));
+        }
+        for arguments in [
+            json!({"amount":-2}),
+            json!({"amount":3,"axis":"horizontal"}),
+        ] {
+            let result = client
+                .call_tool(call("scroll_mouse", arguments))
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true));
+            assert_eq!(result.structured_content, Some(json!({"completed":true})));
+        }
+        {
+            let state = state.lock().unwrap();
+            for button in [
+                enigo::Button::Left,
+                enigo::Button::Right,
+                enigo::Button::Middle,
+            ] {
+                assert!(
+                    state
+                        .events
+                        .contains(&Event::Button(button, enigo::Direction::Press))
+                );
+                assert!(
+                    state
+                        .events
+                        .contains(&Event::Button(button, enigo::Direction::Release))
+                );
+            }
+            assert_eq!(
+                state
+                    .events
+                    .iter()
+                    .filter(|event| **event == Event::Scroll(-1, enigo::Axis::Vertical))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                state
+                    .events
+                    .iter()
+                    .filter(|event| **event == Event::Scroll(1, enigo::Axis::Horizontal))
+                    .count(),
+                3
+            );
+        }
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_rejects_bad_arguments_without_input() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mouse, state) = FakeMouse::new();
+        let (mouse, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (server, client) = tokio::join!(
+            MouseServer::new(mouse).serve(server_io),
+            ().serve(client_io)
+        );
+        let mut server = server.unwrap();
+        let mut client = client.unwrap();
+        for (name, arguments) in [
+            ("move_mouse", json!({"x":-1,"y":0})),
+            ("move_mouse", json!({"x":1000,"y":0})),
+            ("move_mouse", json!({"x":1,"y":1,"duration_ms":99})),
+            ("move_mouse", json!({"x":1,"y":1,"duration_ms":5001})),
+            ("move_mouse", json!({"x":1.5,"y":1})),
+            ("move_mouse", json!({"y":1})),
+            ("move_mouse", json!({"x":1,"y":1,"duration_ms":-1})),
+            ("move_mouse", json!({"x":1,"y":1,"extra":true})),
+            ("click_mouse", json!({"button":"invalid"})),
+            ("scroll_mouse", json!({"amount":101})),
+            ("scroll_mouse", json!({"amount":1,"axis":"invalid"})),
+        ] {
+            match client.call_tool(call(name, arguments)).await {
+                Err(_) => {}
+                Ok(result) => {
+                    assert_eq!(result.is_error, Some(true), "{name} accepted invalid input")
+                }
+            }
+        }
+        assert!(state.lock().unwrap().events.is_empty());
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_reports_input_failure_as_a_tool_error() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mouse, state) = FakeMouse::new();
+        state
+            .lock()
+            .unwrap()
+            .failures
+            .push(Event::Button(enigo::Button::Left, enigo::Direction::Press));
+        let (mouse, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (server, client) = tokio::join!(
+            MouseServer::new(mouse).serve(server_io),
+            ().serve(client_io)
+        );
+        let mut server = server.unwrap();
+        let mut client = client.unwrap();
+        let result = client
+            .call_tool(call("click_mouse", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        assert_eq!(
+            state.lock().unwrap().events.last(),
+            Some(&Event::Button(
+                enigo::Button::Left,
+                enigo::Direction::Release
+            ))
+        );
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_cancellation_and_disconnect_stop_long_motion() {
+    use rmcp::{
+        model::{CallToolRequest, ClientRequest},
+        service::PeerRequestOptions,
+    };
+
+    for disconnect in [false, true] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut mouse, state) = FakeMouse::new();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let mut started = Some(started);
+            mouse.after_move = Some(Box::new(move || {
+                if let Some(started) = started.take() {
+                    let _ = started.send(());
+                }
+            }));
+            let (mouse, worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+            let (server_io, client_io) = tokio::io::duplex(65536);
+            let (reader, writer) = tokio::io::split(server_io);
+            let transport = (
+                DisconnectReader {
+                    inner: reader,
+                    shutdown: worker.shutdown_token(),
+                },
+                writer,
+            );
+            let (server, client) = tokio::join!(
+                MouseServer::new(mouse).serve(transport),
+                ().serve(client_io)
+            );
+            let server = server.unwrap();
+            let mut client = client.unwrap();
+            let request = client
+                .send_cancellable_request(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(call(
+                        "move_mouse",
+                        json!({"x":800,"y":600,"duration_ms":5000}),
+                    ))),
+                    PeerRequestOptions::no_options(),
+                )
+                .await
+                .unwrap();
+            ready.await.unwrap();
+            if disconnect {
+                client.close().await.unwrap();
+                server.waiting().await.unwrap();
+            } else {
+                request
+                    .cancel(Some("test cancellation".into()))
+                    .await
+                    .unwrap();
+                // A position query waits behind the cancelled operation, proving the worker stopped it.
+                let result = client
+                    .call_tool(call("get_mouse_position", json!({})))
+                    .await
+                    .unwrap();
+                assert_ne!(result.is_error, Some(true));
+                client.close().await.unwrap();
+                server.waiting().await.unwrap();
+            }
+            let state = state.lock().unwrap();
+            assert_ne!(state.position, (800, 600));
+            assert!(
+                state
+                    .events
+                    .iter()
+                    .all(|event| matches!(event, Event::Move(_, _)))
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
