@@ -14,7 +14,10 @@ use std::{
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
-use crate::input::{MouseClient, Operation, Position};
+use crate::{
+    http::Sessions,
+    input::{MouseClient, Operation, Position},
+};
 
 pub(crate) struct DisconnectReader<R> {
     pub inner: R,
@@ -94,6 +97,7 @@ struct Completion {
 #[derive(Clone)]
 pub(crate) struct MouseServer {
     mouse: MouseClient,
+    sessions: Sessions,
     tool_router: ToolRouter<Self>,
 }
 
@@ -102,7 +106,32 @@ impl MouseServer {
     pub(crate) fn new(mouse: MouseClient) -> Self {
         Self {
             mouse,
+            sessions: Sessions::default(),
             tool_router: Self::tool_router(),
+        }
+    }
+
+    pub(crate) fn with_sessions(mut self, sessions: Sessions) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    /// Runs an operation until it finishes, the request is cancelled, or its HTTP session is deleted.
+    async fn run(
+        &self,
+        operation: Operation,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Position, String> {
+        let deleted = self.sessions.deleted(&context.extensions);
+        tokio::select! {
+            result = self.mouse.execute(operation, context.ct) => result,
+            // Dropping the pending call also tells the input thread to stop.
+            () = async {
+                match deleted {
+                    Some(deleted) => deleted.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => Err("Mouse operation cancelled: session closed".into()),
         }
     }
 
@@ -114,10 +143,7 @@ impl MouseServer {
         &self,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<Position>, String> {
-        self.mouse
-            .execute(Operation::Position, context.ct)
-            .await
-            .map(Json)
+        self.run(Operation::Position, context).await.map(Json)
     }
 
     #[tool(
@@ -129,17 +155,16 @@ impl MouseServer {
         Parameters(params): Parameters<MoveParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<Position>, String> {
-        self.mouse
-            .execute(
-                Operation::Move {
-                    x: params.x,
-                    y: params.y,
-                    duration_ms: params.duration_ms,
-                },
-                context.ct,
-            )
-            .await
-            .map(Json)
+        self.run(
+            Operation::Move {
+                x: params.x,
+                y: params.y,
+                duration_ms: params.duration_ms,
+            },
+            context,
+        )
+        .await
+        .map(Json)
     }
 
     #[tool(
@@ -156,9 +181,7 @@ impl MouseServer {
             MouseButton::Right => enigo::Button::Right,
             MouseButton::Middle => enigo::Button::Middle,
         };
-        self.mouse
-            .execute(Operation::Click(button), context.ct)
-            .await?;
+        self.run(Operation::Click(button), context).await?;
         Ok(Json(Completion { completed: true }))
     }
 
@@ -175,15 +198,14 @@ impl MouseServer {
             ScrollAxis::Vertical => enigo::Axis::Vertical,
             ScrollAxis::Horizontal => enigo::Axis::Horizontal,
         };
-        self.mouse
-            .execute(
-                Operation::Scroll {
-                    amount: params.amount,
-                    axis,
-                },
-                context.ct,
-            )
-            .await?;
+        self.run(
+            Operation::Scroll {
+                amount: params.amount,
+                axis,
+            },
+            context,
+        )
+        .await?;
         Ok(Json(Completion { completed: true }))
     }
 }
