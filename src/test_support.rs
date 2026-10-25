@@ -82,3 +82,50 @@ impl Mouse for FakeMouse {
         Ok(self.state.lock().unwrap().position)
     }
 }
+
+#[cfg(windows)]
+pub(crate) async fn assert_desktop_tools(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) {
+    use rmcp::{model::CallToolRequestParams, serde_json::json};
+    let tools = client.list_all_tools().await.unwrap();
+    let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "activate_window",
+            "capture_window",
+            "click_mouse",
+            "get_mouse_position",
+            "list_windows",
+            "move_mouse",
+            "move_window_to_primary",
+            "scroll_mouse"
+        ]
+    );
+    assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
+    let result = client
+        .call_tool(CallToolRequestParams::new("list_windows"))
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content, Some(json!({"windows":[]})));
+    for name in ["activate_window", "capture_window"] {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new(name)
+                    .with_arguments(json!({"window_id":"stale"}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+    }
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("move_window_to_primary")
+                .with_arguments(json!({"window_id":"stale"}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+}

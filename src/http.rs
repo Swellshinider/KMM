@@ -80,37 +80,36 @@ pub(crate) async fn serve(
         stop,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        None,
     )
     .await
 }
 
 #[cfg(windows)]
-pub(crate) async fn serve_with_browser(
+pub(crate) async fn serve_with_desktop(
     listener: TcpListener,
     mouse: MouseClient,
     stop: CancellationToken,
-    browser: crate::browser_action::BrowserService,
+    desktop: Option<crate::desktop::DesktopService>,
+    browser: Option<crate::browser_action::BrowserService>,
 ) -> std::io::Result<()> {
-    serve_configured(listener, mouse, stop, Some(browser)).await
+    serve_configured(listener, mouse, stop, desktop, browser).await
 }
 
 async fn serve_configured(
     listener: TcpListener,
     mouse: MouseClient,
     stop: CancellationToken,
+    #[cfg(windows)] desktop: Option<crate::desktop::DesktopService>,
     #[cfg(windows)] browser: Option<crate::browser_action::BrowserService>,
 ) -> std::io::Result<()> {
     let sessions = Sessions::default();
+    let server = MouseServer::new(mouse).with_sessions(sessions.clone());
+    #[cfg(windows)]
+    let server = server.with_desktop(desktop).with_browser(browser);
     let service = StreamableHttpService::new(
-        {
-            let sessions = sessions.clone();
-            move || {
-                let server = MouseServer::new(mouse.clone()).with_sessions(sessions.clone());
-                #[cfg(windows)]
-                let server = server.with_browser(browser.clone());
-                Ok(server)
-            }
-        },
+        move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
         // The default Host allowlist is loopback-only (DNS rebinding). Browsers always send
         // Origin, other clients do not, so an empty allowlist rejects only browser origins.

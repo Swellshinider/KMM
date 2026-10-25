@@ -81,7 +81,7 @@ unsafe extern "system" fn collect_content(hwnd: HWND, data: LPARAM) -> i32 {
 
 impl ContentGeometry {
     /// Must run on the dedicated per-monitor-DPI-aware input thread.
-    pub(crate) fn read(pid: u32) -> Result<Self, String> {
+    pub(crate) fn read(pid: u32, selected_root: usize) -> Result<Self, String> {
         if pid == 0 {
             return Err("Browser process ID is invalid".into());
         }
@@ -98,6 +98,9 @@ impl ContentGeometry {
                 "Expected exactly one visible window in the dedicated browser process".into(),
             );
         };
+        if *root != selected_root {
+            return Err("Selected window is not the dedicated browser window".into());
+        }
         // SAFETY: foreground query returns a borrowed handle.
         if unsafe { GetForegroundWindow() } as usize != *root {
             return Err("Dedicated browser window must be in the foreground".into());

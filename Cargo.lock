@@ -912,6 +912,7 @@ dependencies = [
  "serde",
  "tokio",
  "tokio-util",
+ "windows",
  "windows-sys",
 ]
 
