@@ -7,6 +7,13 @@ input APIs. Claude Code CLI and Codex CLI are supported integration targets from
 Movement uses smooth acceleration and deceleration; it is not a guarantee of
 human-like or undetectable input. Short movements and display edges can limit curvature.
 
+Windows also has opt-in Chrome/Edge tools for observing the current tab and
+clicking a referenced element through the OS mouse with a verified text change.
+Start a dedicated disposable browser separately and pass `--browser-cdp-port PORT`.
+See [Browser interaction and evaluation](docs/browser.md) for setup, tool results,
+coordinate calibration, emergency stop, and the disposable evaluation runner.
+Without this flag, the four mouse tools and transports work as before.
+
 ## Build and connect
 
 Install Rust stable and the platform prerequisites:

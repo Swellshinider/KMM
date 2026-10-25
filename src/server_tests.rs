@@ -13,6 +13,41 @@ fn call(name: &'static str, arguments: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name).with_arguments(arguments.as_object().unwrap().clone())
 }
 
+#[cfg(windows)]
+#[test]
+fn browser_tool_schemas_require_a_postcondition_and_expose_dispatch_states() {
+    let tools = MouseServer::browser_tool_router().list_all();
+    assert_eq!(tools.len(), 2);
+    let click = tools
+        .iter()
+        .find(|tool| tool.name == "click_element")
+        .unwrap();
+    let schema = rmcp::serde_json::to_value(&click.input_schema).unwrap();
+    for required in ["tab_id", "element_id", "expect"] {
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(required))
+        );
+    }
+    assert_eq!(schema["additionalProperties"], false);
+    let output = rmcp::serde_json::to_value(&click.output_schema).unwrap();
+    let definitions = output["$defs"].as_object().unwrap();
+    assert_eq!(
+        definitions["CommandState"]["enum"],
+        json!(["not_sent", "sent", "unknown"])
+    );
+    assert_eq!(
+        definitions["EventState"]["enum"],
+        json!(["received", "unobserved"])
+    );
+    assert_eq!(
+        definitions["ResultState"]["enum"],
+        json!(["confirmed", "unconfirmed"])
+    );
+}
+
 #[tokio::test]
 async fn mcp_discovers_tools_and_executes_against_fake_input() {
     tokio::time::timeout(Duration::from_secs(10), async {

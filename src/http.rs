@@ -74,11 +74,42 @@ pub(crate) async fn serve(
     mouse: MouseClient,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
+    serve_configured(
+        listener,
+        mouse,
+        stop,
+        #[cfg(windows)]
+        None,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn serve_with_browser(
+    listener: TcpListener,
+    mouse: MouseClient,
+    stop: CancellationToken,
+    browser: crate::browser_action::BrowserService,
+) -> std::io::Result<()> {
+    serve_configured(listener, mouse, stop, Some(browser)).await
+}
+
+async fn serve_configured(
+    listener: TcpListener,
+    mouse: MouseClient,
+    stop: CancellationToken,
+    #[cfg(windows)] browser: Option<crate::browser_action::BrowserService>,
+) -> std::io::Result<()> {
     let sessions = Sessions::default();
     let service = StreamableHttpService::new(
         {
             let sessions = sessions.clone();
-            move || Ok(MouseServer::new(mouse.clone()).with_sessions(sessions.clone()))
+            move || {
+                let server = MouseServer::new(mouse.clone()).with_sessions(sessions.clone());
+                #[cfg(windows)]
+                let server = server.with_browser(browser.clone());
+                Ok(server)
+            }
         },
         Arc::new(LocalSessionManager::default()),
         // The default Host allowlist is loopback-only (DNS rebinding). Browsers always send

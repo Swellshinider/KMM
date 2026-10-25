@@ -19,6 +19,11 @@ use crate::{
     input::{MouseClient, Operation, Position},
 };
 
+#[cfg(windows)]
+use crate::browser_action::{
+    BrowserService, ClickResult, ElementClickParams, ObserveParams, ObservedBrowser,
+};
+
 pub(crate) struct DisconnectReader<R> {
     pub inner: R,
     pub shutdown: CancellationToken,
@@ -98,6 +103,8 @@ struct Completion {
 pub(crate) struct MouseServer {
     mouse: MouseClient,
     sessions: Sessions,
+    #[cfg(windows)]
+    browser: Option<BrowserService>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -107,6 +114,8 @@ impl MouseServer {
         Self {
             mouse,
             sessions: Sessions::default(),
+            #[cfg(windows)]
+            browser: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -207,6 +216,59 @@ impl MouseServer {
         )
         .await?;
         Ok(Json(Completion { completed: true }))
+    }
+}
+
+#[cfg(windows)]
+#[tool_router(router = browser_tool_router)]
+impl MouseServer {
+    pub(crate) fn with_browser(mut self, browser: Option<BrowserService>) -> Self {
+        if browser.is_some() {
+            self.tool_router += Self::browser_tool_router();
+        }
+        self.browser = browser;
+        self
+    }
+
+    #[tool(
+        description = "Observe the current tab of the dedicated Chrome/Edge window. Returns compact element references, roles, names and bounds. Optional query filters names/text; references expire on navigation or replacement.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn observe_browser(
+        &self,
+        Parameters(params): Parameters<ObserveParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<ObservedBrowser>, String> {
+        let browser = self.browser.as_ref().ok_or("Browser tools are disabled")?;
+        let deleted = self.sessions.deleted(&context.extensions);
+        tokio::select! {
+            result = browser.observe(params.query.as_deref()) => result.map(Json),
+            () = context.ct.cancelled() => Err("Browser observation cancelled".into()),
+            () = async {
+                match deleted {
+                    Some(deleted) => deleted.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => Err("Browser observation cancelled: session closed".into()),
+        }
+    }
+
+    #[tool(
+        description = "Move and click a referenced element once using the OS mouse. Requires an expected text change on another referenced element. Separately reports OS dispatch, received click, and confirmed result. Never automatically retry an uncertain click. Calibrate window geometry on the local evaluation page first.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn click_element(
+        &self,
+        Parameters(params): Parameters<ElementClickParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<ClickResult>, String> {
+        let browser = self.browser.as_ref().ok_or("Browser tools are disabled")?;
+        let deleted = self.sessions.deleted(&context.extensions);
+        Ok(Json(
+            browser
+                .click(&self.mouse, params, context.ct, deleted)
+                .await,
+        ))
     }
 }
 

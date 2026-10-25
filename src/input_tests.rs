@@ -296,11 +296,11 @@ async fn shutdown_stops_active_motion_and_discards_pending_input() {
     assert!(
         client
             .sender
-            .try_send(Request {
+            .try_send(Work::Input(Request {
                 operation: Operation::Click(Button::Left),
                 cancelled: CancellationToken::new(),
                 reply
-            })
+            }))
             .is_ok()
     );
     drop(worker);
@@ -347,4 +347,224 @@ async fn backend_initialization_and_input_errors_reach_caller() {
             .unwrap_err()
             .contains("fake input failure")
     );
+}
+
+#[tokio::test]
+async fn transaction_holds_worker_until_drop_and_preserves_queue_limit() {
+    let (mouse, state) = FakeMouse::new();
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let mut transaction = client.transaction(CancellationToken::new()).await.unwrap();
+    transaction
+        .execute(Operation::Move {
+            x: 500,
+            y: 400,
+            duration_ms: Some(100),
+        })
+        .await
+        .unwrap();
+    let (reply, response) = oneshot::channel();
+    client
+        .sender
+        .try_send(Work::Input(Request {
+            operation: Operation::Click(Button::Right),
+            cancelled: CancellationToken::new(),
+            reply,
+        }))
+        .ok()
+        .unwrap();
+    assert!(
+        client
+            .execute(Operation::Position, CancellationToken::new())
+            .await
+            .unwrap_err()
+            .contains("busy")
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .all(|event| matches!(event, Event::Move(_, _)))
+    );
+    transaction
+        .execute(Operation::Click(Button::Left))
+        .await
+        .unwrap();
+    assert_eq!(transaction.click_state(), ClickState::Sent);
+    drop(transaction);
+    tokio::time::timeout(Duration::from_secs(1), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let events = &state.lock().unwrap().events;
+    assert_eq!(
+        events[events.len() - 4..],
+        [
+            Event::Button(Button::Left, Direction::Press),
+            Event::Button(Button::Left, Direction::Release),
+            Event::Button(Button::Right, Direction::Press),
+            Event::Button(Button::Right, Direction::Release),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn transaction_cancellation_stops_motion_and_does_not_send_click() {
+    let (mut mouse, state) = FakeMouse::new();
+    let cancelled = CancellationToken::new();
+    let stop = cancelled.clone();
+    mouse.after_move = Some(Box::new(move || stop.cancel()));
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let mut transaction = client.transaction(cancelled).await.unwrap();
+    assert!(
+        transaction
+            .execute(Operation::Move {
+                x: 800,
+                y: 600,
+                duration_ms: Some(5000)
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        transaction
+            .execute(Operation::Click(Button::Left))
+            .await
+            .is_err()
+    );
+    assert_eq!(transaction.click_state(), ClickState::NotSent);
+    drop(transaction);
+    client
+        .execute(Operation::Position, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().events.len(), 1);
+}
+
+#[tokio::test]
+async fn transaction_deadline_includes_queue_wait_and_releases_worker() {
+    let (mouse, state) = FakeMouse::new();
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let mut first = client.transaction(CancellationToken::new()).await.unwrap();
+    let result = client
+        .transaction_until(
+            CancellationToken::new(),
+            Instant::now() + Duration::from_millis(20),
+        )
+        .await;
+    assert!(matches!(result, Err(error) if error.contains("deadline")));
+    first.execute(Operation::Position).await.unwrap();
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match client
+                .execute(Operation::Position, CancellationToken::new())
+                .await
+            {
+                Err(error) if error.contains("busy") => {
+                    tokio::time::sleep(Duration::from_millis(1)).await
+                }
+                result => {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut next = client.transaction(CancellationToken::new()).await.unwrap();
+    next.execute(Operation::Position).await.unwrap();
+    assert!(state.lock().unwrap().events.is_empty());
+    drop(next);
+    let mut expired = client
+        .transaction_until(
+            CancellationToken::new(),
+            Instant::now() + Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+    assert!(
+        expired
+            .execute(Operation::Move {
+                x: 800,
+                y: 600,
+                duration_ms: Some(5000)
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(expired.click_state(), ClickState::NotSent);
+    drop(expired);
+    client
+        .execute(Operation::Position, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn transaction_partial_click_is_uncertain_and_always_releases() {
+    for direction in [Direction::Press, Direction::Release] {
+        let (mouse, state) = FakeMouse::new();
+        state
+            .lock()
+            .unwrap()
+            .failures
+            .push(Event::Button(Button::Left, direction));
+        let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+        let mut transaction = client.transaction(CancellationToken::new()).await.unwrap();
+        assert!(
+            transaction
+                .execute(Operation::Click(Button::Left))
+                .await
+                .is_err()
+        );
+        assert_eq!(transaction.click_state(), ClickState::Unknown);
+        let events = &state.lock().unwrap().events;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == Event::Button(Button::Left, Direction::Press))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.last(),
+            Some(&Event::Button(Button::Left, Direction::Release))
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_aborts_lease_and_discards_queued_input() {
+    let (mouse, state) = FakeMouse::new();
+    let (client, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let mut transaction = client.transaction(CancellationToken::new()).await.unwrap();
+    let (reply, response) = oneshot::channel();
+    client
+        .sender
+        .try_send(Work::Input(Request {
+            operation: Operation::Click(Button::Right),
+            cancelled: CancellationToken::new(),
+            reply,
+        }))
+        .ok()
+        .unwrap();
+    client.shutdown_token().cancel();
+    assert!(
+        transaction
+            .execute(Operation::Click(Button::Left))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), response)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(transaction.click_state(), ClickState::NotSent);
+    assert!(state.lock().unwrap().events.is_empty());
 }
