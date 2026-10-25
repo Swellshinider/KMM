@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="kmm-evaluation" content="1">
+  <title>KMM disposable browser evaluation</title>
+  <style>
+    :root { font: 16px/1.5 system-ui, sans-serif; color: #17202a; background: #eef1f5; }
+    body { margin: 0; }
+    main { max-width: 760px; margin: 32px auto; padding: 24px; background: white; border-radius: 8px; }
+    h1 { margin: 0 0 8px; font-size: 24px; }
+    p { margin: 8px 0; }
+    #arena { position: relative; height: 330px; margin-top: 24px; border: 2px solid #526071; background: #f7f9fc; overflow: hidden; }
+    #increment { position: absolute; top: 72px; left: 100px; min-width: 190px; min-height: 56px; padding: 12px 20px; border: 2px solid #123d72; border-radius: 6px; background: #195ba6; color: white; font: inherit; }
+    #increment:focus-visible { outline: 4px solid #e19b00; outline-offset: 3px; }
+    #increment:disabled { background: #697888; }
+    #counter { position: absolute; top: 235px; left: 24px; font-weight: 650; }
+    #overlay { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; background: #e9edf2ee; border: 3px dashed #b34b2a; }
+    #overlay[hidden] { display: none; }
+    #scenario { color: #465365; }
+    @keyframes moving { from { left: 100px; } to { left: 380px; } }
+    #arena.moving #increment { animation: moving 80ms linear infinite alternate; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>KMM disposable browser evaluation</h1>
+    <p>This page has no external requests, account data, or destructive actions.</p>
+    <p>Keep this window on the primary monitor. Use <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F9</kbd> to stop KMM input.</p>
+    <p id="scenario">Scenario: baseline</p>
+    <div id="arena" aria-label="Evaluation area">
+      <button id="increment" type="button">Increment counter</button>
+      <output id="counter" role="status" aria-label="Counter" aria-live="polite">Count: 0</output>
+      <div id="overlay" hidden>Test overlay: the target must not be clicked.</div>
+    </div>
+  </main>
+  <script>
+    (() => {
+      const arena = document.querySelector('#arena');
+      const counter = document.querySelector('#counter');
+      const overlay = document.querySelector('#overlay');
+      const scenario = document.querySelector('#scenario');
+      const baseline = () => ({ overlay: false, disabled: false, delayMs: 0, suppressResult: false, shiftOnHover: false, animate: false, transparentAncestor: false, differentAccessibleName: false });
+      let options = baseline();
+      let count = 0;
+      let clicks = 0;
+      let pending = [];
+      let events = [];
+      let generation = 0;
+
+      const button = () => document.querySelector('#increment');
+      const buttonTemplate = button().cloneNode(true);
+      function bind(node) {
+        node.addEventListener('pointerenter', () => {
+          if (options.shiftOnHover) node.style.left = '390px';
+        });
+        node.addEventListener('click', () => {
+          clicks++;
+          const expectedGeneration = generation;
+          if (options.suppressResult) return;
+          const update = () => {
+            if (generation === expectedGeneration) counter.textContent = `Count: ${++count}`;
+          };
+          if (options.delayMs) pending.push(setTimeout(update, options.delayMs));
+          else update();
+        });
+      }
+      bind(button());
+
+      for (const type of ['pointermove', 'pointerdown', 'pointerup', 'click']) {
+        document.addEventListener(type, event => {
+          const coalesced = type === 'pointermove' && typeof event.getCoalescedEvents === 'function'
+            ? event.getCoalescedEvents().map(sample => ({ t: sample.timeStamp, x: sample.clientX, y: sample.clientY }))
+            : null;
+          events.push({
+            type, timestamp: event.timeStamp, received: performance.now(),
+            x: event.clientX, y: event.clientY, screenX: event.screenX, screenY: event.screenY,
+            button: event.button, buttons: event.buttons, target: event.target.id || event.target.tagName,
+            isTrusted: event.isTrusted, coalesced,
+          });
+          if (events.length > 10000) events.shift();
+        }, { capture: true, passive: true });
+      }
+
+      window.kmmEval = Object.freeze({
+        configure(next = {}) {
+          options = { ...baseline(), ...next };
+          overlay.hidden = !options.overlay;
+          button().disabled = Boolean(options.disabled);
+          button().style.left = '100px';
+          arena.style.opacity = options.transparentAncestor ? '0' : '1';
+          if (options.differentAccessibleName) button().setAttribute('aria-label', 'Commit');
+          else button().removeAttribute('aria-label');
+          arena.classList.toggle('moving', Boolean(options.animate));
+          scenario.textContent = `Scenario: ${Object.entries(options).filter(([, value]) => value).map(([key]) => key).join(', ') || 'baseline'}`;
+        },
+        reset() {
+          generation++;
+          for (const timer of pending) clearTimeout(timer);
+          pending = [];
+          count = 0;
+          clicks = 0;
+          events = [];
+          if (!button()) {
+            const replacement = buttonTemplate.cloneNode(true);
+            arena.prepend(replacement);
+            bind(replacement);
+          }
+          counter.textContent = 'Count: 0';
+          this.configure();
+        },
+        replaceButton() {
+          const replacement = button().cloneNode(true);
+          button().replaceWith(replacement);
+          bind(replacement);
+        },
+        removeButton() { button().remove(); },
+        snapshot() {
+          return { count, clicks, events: events.slice(), scenario: { ...options }, viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio } };
+        },
+      });
+    })();
+  </script>
+</body>
+</html>

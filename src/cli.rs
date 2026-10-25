@@ -13,6 +13,10 @@ Usage:
 Options:
   --http         Listen on 127.0.0.1 only, never on other interfaces
   --port PORT    HTTP port, 0-65535 (0 picks a free port); requires --http
+  --browser-cdp-port PORT
+                 Enable Windows browser tools through CDP on 127.0.0.1:PORT.
+                 Start a dedicated Chrome/Edge profile separately.
+                 Ctrl+Alt+F9 stops input until the server is restarted.
   -h, --help     Show this help
 
 The HTTP endpoint has no authentication: any local process that can reach it
@@ -27,12 +31,23 @@ pub(crate) enum Mode {
     Help,
 }
 
-pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, String> {
-    let (mut http, mut port) = (false, None);
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Config {
+    pub mode: Mode,
+    pub browser_cdp_port: Option<u16>,
+}
+
+pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
+    let (mut http, mut port, mut browser_cdp_port) = (false, None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-h" | "--help" => return Ok(Mode::Help),
+            "-h" | "--help" => {
+                return Ok(Config {
+                    mode: Mode::Help,
+                    browser_cdp_port: None,
+                });
+            }
             "--http" if http => return Err("--http was given more than once".into()),
             "--http" => http = true,
             "--port" if port.is_some() => return Err("--port was given more than once".into()),
@@ -44,16 +59,37 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
                         .map_err(|_| format!("Invalid port '{value}': use 0-65535"))?,
                 );
             }
+            "--browser-cdp-port" if browser_cdp_port.is_some() => {
+                return Err("--browser-cdp-port was given more than once".into());
+            }
+            "--browser-cdp-port" => {
+                let value = args.next().ok_or("--browser-cdp-port requires a value")?;
+                let parsed = value
+                    .parse::<u16>()
+                    .map_err(|_| "Browser CDP port must be 1-65535".to_string())?;
+                if parsed == 0 {
+                    return Err("Browser CDP port must be 1-65535".into());
+                }
+                browser_cdp_port = Some(parsed);
+            }
             _ => return Err(format!("Unknown argument '{arg}'")),
         }
     }
-    match (http, port) {
-        (true, port) => Ok(Mode::Http {
-            port: port.unwrap_or(DEFAULT_PORT),
-        }),
-        (false, Some(_)) => Err("--port requires --http".into()),
-        (false, None) => Ok(Mode::Stdio),
+    #[cfg(not(windows))]
+    if browser_cdp_port.is_some() {
+        return Err("Browser tools currently require Windows".into());
     }
+    let mode = match (http, port) {
+        (true, port) => Mode::Http {
+            port: port.unwrap_or(DEFAULT_PORT),
+        },
+        (false, Some(_)) => return Err("--port requires --http".into()),
+        (false, None) => Mode::Stdio,
+    };
+    Ok(Config {
+        mode,
+        browser_cdp_port,
+    })
 }
 
 #[cfg(test)]
@@ -61,7 +97,7 @@ mod tests {
     use super::*;
 
     fn parse_args(args: &[&str]) -> Result<Mode, String> {
-        parse(args.iter().map(|arg| arg.to_string()))
+        parse(args.iter().map(|arg| arg.to_string())).map(|config| config.mode)
     }
 
     #[test]
@@ -89,12 +125,44 @@ mod tests {
             &["--http", "--port", "-1"],
             &["--http", "--port", "abc"],
             &["--http", "--http"],
+            &["--browser-cdp-port"],
+            &["--browser-cdp-port", "0"],
+            &["--browser-cdp-port", "65536"],
+            &["--browser-cdp-port", "http://example.com"],
+            &["--browser-cdp-port", "9222", "--browser-cdp-port", "9223"],
             &["--http", "--port", "1", "--port", "2"],
             &["--http", "extra"],
             &["--host", "0.0.0.0"],
             &["--http", "--host", "0.0.0.0"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn browser_port_is_opt_in_and_platform_scoped() {
+        assert_eq!(parse(Vec::<String>::new()).unwrap().browser_cdp_port, None);
+        for (args, expected_mode) in [
+            (vec!["--browser-cdp-port", "9222"], Mode::Stdio),
+            (
+                vec!["--http", "--browser-cdp-port", "9222"],
+                Mode::Http { port: DEFAULT_PORT },
+            ),
+        ] {
+            let parsed = parse(args.into_iter().map(String::from));
+            #[cfg(windows)]
+            assert_eq!(
+                parsed.unwrap(),
+                Config {
+                    mode: expected_mode,
+                    browser_cdp_port: Some(9222)
+                }
+            );
+            #[cfg(not(windows))]
+            {
+                let _ = expected_mode;
+                assert!(parsed.unwrap_err().contains("Windows"));
+            }
         }
     }
 }

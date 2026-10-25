@@ -10,6 +10,14 @@ use serde::Serialize;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(windows)]
+use crate::native::ContentGeometry;
+#[cfg(any(windows, test))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
 use crate::motion::{plan_motion, validate_position};
 
 pub(crate) fn system_mouse() -> Result<Enigo, String> {
@@ -71,9 +79,57 @@ struct Request {
     reply: oneshot::Sender<Result<Position, String>>,
 }
 
+enum Work {
+    Input(Request),
+    #[cfg(any(windows, test))]
+    Transaction(TransactionRequest),
+}
+
+#[cfg(any(windows, test))]
+struct TransactionRequest {
+    commands: mpsc::Receiver<TransactionCommand>,
+    cancelled: CancellationToken,
+    deadline: Instant,
+    ready: oneshot::Sender<Result<(), String>>,
+    click_state: Arc<AtomicU8>,
+}
+
+#[cfg(any(windows, test))]
+enum TransactionCommand {
+    Execute {
+        operation: Operation,
+        #[cfg(windows)]
+        guard: Option<ContentGeometry>,
+        reply: oneshot::Sender<Result<Position, String>>,
+    },
+    #[cfg(windows)]
+    Geometry {
+        pid: u32,
+        reply: oneshot::Sender<Result<ContentGeometry, String>>,
+    },
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClickState {
+    NotSent,
+    Unknown,
+    Sent,
+}
+
+/// Dropping the lease stops its pending input before the next queued request runs.
+#[cfg(any(windows, test))]
+pub(crate) struct MouseTransaction {
+    commands: SyncSender<TransactionCommand>,
+    cancelled: CancellationToken,
+    shutdown: CancellationToken,
+    deadline: Instant,
+    click_state: Arc<AtomicU8>,
+}
+
 #[derive(Clone)]
 pub(crate) struct MouseClient {
-    sender: SyncSender<Request>,
+    sender: SyncSender<Work>,
     shutdown: CancellationToken,
 }
 
@@ -88,7 +144,7 @@ impl MouseClient {
         F: FnOnce() -> Result<M, String> + Send + 'static,
         M: Mouse + 'static,
     {
-        let (sender, receiver) = mpsc::sync_channel::<Request>(1);
+        let (sender, receiver) = mpsc::sync_channel::<Work>(1);
         let shutdown = CancellationToken::new();
         let stopped = shutdown.clone();
         let thread = thread::Builder::new()
@@ -99,21 +155,29 @@ impl MouseClient {
                     eprintln!("{error}");
                 }
                 while !stopped.is_cancelled() {
-                    let request = match receiver.recv_timeout(Duration::from_millis(8)) {
+                    let work = match receiver.recv_timeout(Duration::from_millis(8)) {
                         Ok(request) => request,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
-                    let cancelled = || {
-                        stopped.is_cancelled()
-                            || request.cancelled.is_cancelled()
-                            || request.reply.is_closed()
-                    };
-                    let result = match &mut mouse {
-                        Ok(mouse) => perform(mouse, request.operation, cancelled),
-                        Err(error) => Err(error.clone()),
-                    };
-                    let _ = request.reply.send(result);
+                    match work {
+                        Work::Input(request) => {
+                            let cancelled = || {
+                                stopped.is_cancelled()
+                                    || request.cancelled.is_cancelled()
+                                    || request.reply.is_closed()
+                            };
+                            let result = match &mut mouse {
+                                Ok(mouse) => perform(mouse, request.operation, cancelled),
+                                Err(error) => Err(error.clone()),
+                            };
+                            let _ = request.reply.send(result);
+                        }
+                        #[cfg(any(windows, test))]
+                        Work::Transaction(request) => {
+                            run_transaction(&mut mouse, request, &stopped)
+                        }
+                    }
                 }
             })?;
         Ok((
@@ -138,23 +202,233 @@ impl MouseClient {
         }
         let (reply, response) = oneshot::channel();
         self.sender
-            .try_send(Request {
+            .try_send(Work::Input(Request {
                 operation,
                 cancelled,
                 reply,
-            })
-            .map_err(|error| {
-                match error {
-                    TrySendError::Full(_) => {
-                        "Mouse worker is busy; retry after the current operation"
-                    }
-                    TrySendError::Disconnected(_) => "Mouse worker is unavailable",
-                }
-                .to_string()
-            })?;
+            }))
+            .map_err(queue_error)?;
         response
             .await
             .map_err(|_| "Mouse worker stopped".to_string())?
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) async fn transaction(
+        &self,
+        cancelled: CancellationToken,
+    ) -> Result<MouseTransaction, String> {
+        self.transaction_until(cancelled, Instant::now() + Duration::from_secs(10))
+            .await
+    }
+
+    #[cfg(any(windows, test))]
+    async fn transaction_until(
+        &self,
+        cancelled: CancellationToken,
+        deadline: Instant,
+    ) -> Result<MouseTransaction, String> {
+        if self.shutdown.is_cancelled() || cancelled.is_cancelled() {
+            return Err("Mouse operation cancelled".into());
+        }
+        let cancelled = cancelled.child_token();
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let click_state = Arc::new(AtomicU8::new(0));
+        let lease = MouseTransaction {
+            commands,
+            cancelled: cancelled.clone(),
+            shutdown: self.shutdown.clone(),
+            deadline,
+            click_state: click_state.clone(),
+        };
+        let (ready, response) = oneshot::channel();
+        self.sender
+            .try_send(Work::Transaction(TransactionRequest {
+                commands: receiver,
+                cancelled,
+                deadline,
+                ready,
+                click_state,
+            }))
+            .map_err(queue_error)?;
+        lease.receive(response).await?;
+        Ok(lease)
+    }
+}
+
+fn queue_error<T>(error: TrySendError<T>) -> String {
+    match error {
+        TrySendError::Full(_) => "Mouse worker is busy; retry after the current operation",
+        TrySendError::Disconnected(_) => "Mouse worker is unavailable",
+    }
+    .into()
+}
+
+#[cfg(any(windows, test))]
+impl MouseTransaction {
+    async fn receive<T>(
+        &self,
+        response: oneshot::Receiver<Result<T, String>>,
+    ) -> Result<T, String> {
+        tokio::select! {
+            result = response => result.map_err(|_| "Mouse transaction stopped".to_string())?,
+            () = self.cancelled.cancelled() => Err("Mouse operation cancelled".into()),
+            () = self.shutdown.cancelled() => Err("Mouse operation cancelled".into()),
+            () = tokio::time::sleep_until(self.deadline.into()) => {
+                self.cancelled.cancel();
+                Err("Mouse transaction deadline exceeded".into())
+            }
+        }
+    }
+
+    pub(crate) async fn execute(&mut self, operation: Operation) -> Result<Position, String> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(TransactionCommand::Execute {
+                operation,
+                #[cfg(windows)]
+                guard: None,
+                reply,
+            })
+            .map_err(queue_error)?;
+        self.receive(response).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn execute_guarded(
+        &mut self,
+        operation: Operation,
+        guard: ContentGeometry,
+    ) -> Result<Position, String> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(TransactionCommand::Execute {
+                operation,
+                guard: Some(guard),
+                reply,
+            })
+            .map_err(queue_error)?;
+        self.receive(response).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn geometry(&mut self, pid: u32) -> Result<ContentGeometry, String> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(TransactionCommand::Geometry { pid, reply })
+            .map_err(queue_error)?;
+        self.receive(response).await
+    }
+
+    pub(crate) fn click_state(&self) -> ClickState {
+        match self.click_state.load(Ordering::Acquire) {
+            0 => ClickState::NotSent,
+            2 => ClickState::Sent,
+            _ => ClickState::Unknown,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for MouseTransaction {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
+}
+
+#[cfg(any(windows, test))]
+fn run_transaction<M: Mouse>(
+    mouse: &mut Result<M, String>,
+    request: TransactionRequest,
+    shutdown: &CancellationToken,
+) {
+    let cancelled = || {
+        shutdown.is_cancelled()
+            || request.cancelled.is_cancelled()
+            || Instant::now() >= request.deadline
+    };
+    let mouse = match mouse {
+        Ok(mouse) if !cancelled() => mouse,
+        Ok(_) => {
+            let _ = request.ready.send(Err("Mouse operation cancelled".into()));
+            return;
+        }
+        Err(error) => {
+            let _ = request.ready.send(Err(error.clone()));
+            return;
+        }
+    };
+    if request.ready.send(Ok(())).is_err() {
+        return;
+    }
+    #[cfg(windows)]
+    let mut last_target: Option<(ContentGeometry, (i32, i32))> = None;
+    while !cancelled() {
+        let command = match request.commands.recv_timeout(Duration::from_millis(8)) {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match command {
+            TransactionCommand::Execute {
+                operation,
+                #[cfg(windows)]
+                guard,
+                reply,
+            } => {
+                let stopped = || cancelled() || reply.is_closed();
+                #[cfg(windows)]
+                let point = match operation {
+                    Operation::Move { x, y, .. } => Some((x, y)),
+                    Operation::Click(_) => last_target
+                        .filter(|(previous, _)| Some(*previous) == guard)
+                        .map(|(_, point)| point),
+                    _ => None,
+                };
+                let verify = || {
+                    #[cfg(windows)]
+                    if let Some(guard) = guard {
+                        guard.verify(point)?;
+                        if matches!(operation, Operation::Click(_)) {
+                            let point =
+                                point.ok_or("A guarded click requires a preceding guarded move")?;
+                            if crate::native::cursor_position()? != point {
+                                return Err("Cursor moved after target validation".into());
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                let result = perform_checked(
+                    mouse,
+                    operation,
+                    stopped,
+                    verify,
+                    Some(&request.click_state),
+                );
+                #[cfg(windows)]
+                if let (Ok(_), Some(guard), Operation::Move { x, y, .. }) =
+                    (&result, guard, operation)
+                {
+                    last_target = Some((guard, (x, y)));
+                }
+                let _ = reply.send(result);
+            }
+            #[cfg(windows)]
+            TransactionCommand::Geometry { pid, reply } => {
+                let result = if cancelled() || reply.is_closed() {
+                    Err("Mouse operation cancelled".into())
+                } else {
+                    crate::native::ContentGeometry::read(pid)
+                };
+                let _ = reply.send(result);
+            }
+        }
     }
 }
 
@@ -180,11 +454,22 @@ fn perform(
     operation: Operation,
     cancelled: impl Fn() -> bool,
 ) -> Result<Position, String> {
+    perform_checked(mouse, operation, cancelled, || Ok(()), None)
+}
+
+fn perform_checked(
+    mouse: &mut impl Mouse,
+    operation: Operation,
+    cancelled: impl Fn() -> bool,
+    verify: impl Fn() -> Result<(), String>,
+    #[cfg(any(windows, test))] click_state: Option<&AtomicU8>,
+    #[cfg(not(any(windows, test)))] _click_state: Option<&()>,
+) -> Result<Position, String> {
     let check_cancelled = || {
         if cancelled() {
             Err("Mouse operation cancelled".to_string())
         } else {
-            Ok(())
+            verify()
         }
     };
     check_cancelled()?;
@@ -217,6 +502,10 @@ fn perform(
             }
         }
         Operation::Click(button) => {
+            #[cfg(any(windows, test))]
+            if let Some(state) = click_state {
+                state.store(1, Ordering::Release);
+            }
             let pressed = mouse.button(button, Direction::Press);
             // A failed OS call may still have pressed the button, so always release it.
             let released = mouse.button(button, Direction::Release);
@@ -225,6 +514,10 @@ fn perform(
             }
             pressed.map_err(|error| error.to_string())?;
             released.map_err(|error| error.to_string())?;
+            #[cfg(any(windows, test))]
+            if let Some(state) = click_state {
+                state.store(2, Ordering::Release);
+            }
         }
         Operation::Scroll { amount, axis } => {
             if !(-100..=100).contains(&amount) {

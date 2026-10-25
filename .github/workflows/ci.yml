@@ -20,6 +20,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |
@@ -31,5 +34,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --all-targets --locked
+      - name: Check browser fixture and runner without desktop input
+        run: |
+          node --check src/browser_page.js
+          node --check tests/browser_eval.mjs
+          node tests/browser_eval.mjs --self-test
       - name: Build release
         run: cargo build --release --locked
