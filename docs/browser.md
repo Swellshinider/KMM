@@ -1,5 +1,7 @@
 # Browser interaction and evaluation
 
+[Documentation index](../README.md#documentation) · [Pending work](agents/specification.md#pending-deliveries)
+
 The optional browser mode observes Chrome/Edge over the Chrome DevTools Protocol
 (CDP), then moves and clicks with the existing Enigo OS backend. It does not use
 CDP input, DOM `click()`, or a browser library's synthetic click helper.
@@ -128,7 +130,7 @@ The native worker holds the transaction throughout preflight and confirmation.
 All sessions and both old/new tools share its one-waiter queue. Session deletion,
 request cancellation, shutdown and transaction drop stop the remaining work.
 HTTP connection loss by itself retains the lifecycle limitations documented in
-the README.
+[the transport guide](setup.md#lifecycle-differences-from-stdio).
 
 ## Coordinates and checks
 
