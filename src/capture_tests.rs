@@ -153,7 +153,7 @@ fn native_png_encoder_refuses_a_payload_above_the_limit() {
     };
     let mut state = 0x12345678u32;
     let mut pixels = vec![0u8; region.width as usize * region.height as usize * 4];
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
