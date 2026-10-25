@@ -22,6 +22,37 @@ use crate::{
 
 type Client = RunningService<RoleClient, ()>;
 
+#[cfg(windows)]
+#[tokio::test]
+async fn desktop_tools_over_http_reject_stale_targets_without_input() {
+    within(async {
+        let (mouse, state) = FakeMouse::new();
+        let (mouse, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+        let listener = bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve_with_desktop(
+            listener,
+            mouse,
+            stop.clone(),
+            Some(crate::desktop::DesktopService::fake()),
+            None,
+        ));
+        let mut client = ()
+            .serve(StreamableHttpClientTransport::from_uri(format!(
+                "http://{addr}/mcp"
+            )))
+            .await
+            .unwrap();
+        crate::test_support::assert_desktop_tools(&client).await;
+        assert!(state.lock().unwrap().events.is_empty());
+        client.close().await.unwrap();
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    })
+    .await;
+}
+
 struct Harness {
     addr: SocketAddr,
     state: Arc<Mutex<FakeState>>,

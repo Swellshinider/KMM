@@ -22,6 +22,58 @@ cancellation, session deletion, shutdown) and check Origin/Host rejection, no CO
 and loopback-only binding. Binary tests cover `--help`, invalid arguments, an
 occupied port, and an MCP handshake with the real HTTP binary that only lists tools.
 
+The capture backend pins `GraphicsCapture.dll` for the KMM process lifetime so
+late runtime callbacks cannot execute unloaded code. Individual frames, pools,
+sessions, and image buffers are still released per request. Revisit this workaround
+when the affected Windows capture runtime no longer needs it; see the explanatory
+comment in [the capture backend](../src/capture.rs).
+
+### Windows desktop delivery (2026-10-25)
+
+The subsequent `move_window_to_primary` addition passed 73 automated tests, Clippy,
+and a release build. A live KMM HTTP trial moved a selected window from secondary
+to primary, re-read its changed DPI/bounds, activated it, and confirmed the result
+of a requested click by a fresh window capture. A separate Codex CLI native MCP
+call to `get_mouse_position` succeeded against the shared HTTP server. The earlier
+47-scenario browser run below predates this additional window tool.
+
+On this Windows checkout, `cargo test --all-targets --locked` passed all 72 tests,
+`cargo clippy --all-targets --locked -- -D warnings` passed, and
+`cargo build --release --locked` passed. The evaluation runner's `--self-test`
+and JavaScript syntax check also passed. These automated checks do not replace
+the disposable desktop scenarios below.
+
+Use the release executable for the current desktop evaluation:
+
+```powershell
+node tests/browser_eval.mjs --browser chrome --transport both --binary target/release/kernel-mouse-move.exe
+```
+
+That command passed all 47 Chrome desktop scenarios: 23 over stdio and 24 over
+HTTP, each with a fresh disposable profile. The six new scenarios per transport
+cover owned-window discovery/activation, native PNG/crop metadata, covered-window
+pixel preservation without focus change, minimized capture refusal/restoration,
+wrong-window binding and pre-click focus loss, and destroyed references. Existing
+verified-click and cancellation scenarios also passed. Local reports are
+`target/browser-eval/run-2Lm2Au/results.jsonl` (stdio) and
+`target/browser-eval/run-q7WxlM/results.jsonl` (HTTP); these artifacts are ignored
+and are not distributed with the repository. A saved full fixture screenshot was
+also inspected visually.
+
+A separate release `--desktop` smoke check, without CDP, passed over stdio and
+HTTP: it exposed the expected seven tools and rejected unknown activation/capture
+window IDs. This scripted smoke check is separate from the 72 automated tests.
+
+The current Edge attempt timed out before its disposable debugging endpoint was
+available. No KMM browser-tool trials ran for Edge, and this attempt does not
+establish the cause of startup failure.
+
+These are scripted local trials, not model-driven acceptance. Forced activation
+denial, focus loss during pressure, protected/unavailable capture, secondary-monitor
+refusal, other display scales, page zoom, cancellation after pressure, and physical
+Ctrl+Alt+F9 activation remain unverified. macOS/Linux builds were not run locally;
+their existing CI jobs remain the cross-platform checks.
+
 ### Windows desktop validation (v0.1.0, stdio)
 
 The checks below used **stdio only**; for HTTP see
@@ -110,6 +162,15 @@ a disposable scratch window on the primary display:
 - Close the client/server and confirm input stops; reconnect and verify normal operation.
 
 ## Reviewing changes
+
+For the window/screenshot delivery, run the [browser evaluation](browser.md#measurement-and-evaluation)
+against the current build over both transports. Inspect the saved native window
+and covered-region PNGs and their coordinate metadata. The runner owns its scratch
+window and disposable browser profile; it must not activate, cover, or close a
+personal application. Force-denied activation, protected capture, focus loss
+during pressure, and physical emergency-hotkey behavior still require controlled
+manual checks. Earlier browser-only trial counts do not establish these new tools
+or the required click `window_id` passed desktop testing.
 
 Use the existing Rust architecture and locked dependencies. Validate functional
 changes with the narrowest relevant checks, then the wider checks above when

@@ -55,6 +55,8 @@ Moving the physical mouse is **not** a pause signal: stop the client/server to r
 
 Windows UIPI and privilege boundaries may prevent input into elevated applications.
 This project does not bypass them. There are no kernel drivers, protection/evasion
-guarantees, multi-monitor control, dragging, keyboard input, screenshots, remote or
+guarantees, multi-monitor control, dragging, keyboard input, remote or
 authenticated HTTP access, or HTTP transports other than loopback Streamable HTTP.
+Windows window discovery, activation, and screenshots are available through
+the optional [desktop tools](browser.md#desktop-window-tools).
 

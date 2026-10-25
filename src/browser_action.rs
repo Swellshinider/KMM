@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     browser::{BrowserAction, BrowserClient, Observation, Viewport},
+    desktop::DesktopService,
     input::{ClickState, MouseClient, MouseTransaction, Operation},
     native::ContentGeometry,
 };
@@ -38,6 +39,7 @@ pub(crate) struct ExpectedText {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ElementClickParams {
+    pub window_id: String,
     pub tab_id: String,
     pub element_id: String,
     pub expect: ExpectedText,
@@ -62,6 +64,7 @@ pub(crate) struct Metrics {
 
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct ObservedBrowser {
+    pub window_id: String,
     #[serde(flatten)]
     pub observation: Observation,
     pub metrics: Metrics,
@@ -104,6 +107,7 @@ pub(crate) struct ClickResult {
 #[derive(Clone)]
 pub(crate) struct BrowserService {
     browser: BrowserClient,
+    desktop: DesktopService,
     calibration: Arc<Mutex<Option<Calibration>>>,
     attempts: Arc<AtomicU64>,
 }
@@ -133,9 +137,10 @@ struct Progress {
 }
 
 impl BrowserService {
-    pub(crate) fn new(browser: BrowserClient) -> Self {
+    pub(crate) fn new(browser: BrowserClient, desktop: DesktopService) -> Self {
         Self {
             browser,
+            desktop,
             calibration: Arc::new(Mutex::new(None)),
             attempts: Arc::new(AtomicU64::new(0)),
         }
@@ -147,13 +152,16 @@ impl BrowserService {
         }
         let began = Instant::now();
         let browser = self.browser.request_scope();
+        let target = self.desktop.browser_window(browser.pid().await).await?;
         let observation = tokio::time::timeout(ACTION_TIMEOUT, browser.observe(query))
             .await
             .map_err(|_| "Browser observation timed out".to_string())??;
         let bytes = serde_json::to_vec(&observation)
             .map_err(|_| "Cannot serialize browser observation")?
             .len();
+        target.verify()?;
         Ok(ObservedBrowser {
+            window_id: target.window_id,
             observation,
             metrics: Metrics {
                 latency_ms: elapsed_ms(began),
@@ -252,7 +260,11 @@ impl BrowserService {
                 &params.expect.text,
             )
             .await?;
-        let geometry = tx.geometry(action.browser_pid).await?;
+        let target = self.desktop.resolve(&params.window_id).await?;
+        if target.pid != action.browser_pid {
+            return Err("Selected window does not belong to the connected browser".into());
+        }
+        let geometry = tx.geometry(action.browser_pid, target).await?;
         geometry.validate_viewport(
             action.viewport.width,
             action.viewport.height,

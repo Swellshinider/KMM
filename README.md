@@ -2,8 +2,9 @@
 
 A Rust MCP server for local mouse control over stdio or loopback Streamable HTTP.
 It reads cursor position, moves along curved paths, clicks, and scrolls through OS
-input APIs. Windows can also observe a dedicated Chrome/Edge tab through CDP and
-click a referenced element with a verified text change.
+input APIs. Windows can discover and activate windows, capture window screenshots,
+observe a dedicated Chrome/Edge tab through CDP, and click a referenced element
+with a verified text change.
 
 Smooth movement is not a guarantee of human origin or undetectable input.
 
@@ -15,6 +16,7 @@ Smooth movement is not a guarantee of human origin or undetectable input.
 - Windows 10+ with the MSVC toolchain and Microsoft C++ Build Tools for the primary
   supported target. macOS and Linux/X11 remain experimental; Wayland is excluded.
 - Chrome or Edge with a disposable profile for the optional Windows browser tools.
+- Windows 10 version 1903+ and supported graphics hardware for window capture.
 - Node 24+ only for the browser evaluation runner.
 
 ### Installation
@@ -49,13 +51,15 @@ The default tools are `get_mouse_position`, `move_mouse`, `click_mouse`, and
 `scroll_mouse`. Read position and display dimensions before sending input.
 See [Mouse tools and limitations](docs/usage.md) for arguments and cancellation.
 
-On Windows, `--browser-cdp-port PORT` additionally enables `observe_browser` and
-`click_element`. Start a dedicated browser separately; follow the
-[browser interaction guide](docs/browser.md) for calibration and verified clicks.
-Ctrl+Alt+F9 stops input in browser mode until KMM is restarted.
+On Windows, `--desktop` additionally enables `list_windows`, `activate_window`,
+`move_window_to_primary`, and `capture_window`. `--browser-cdp-port PORT` enables these tools plus
+`observe_browser` and `click_element`. Start a dedicated browser separately, then
+discover and activate its window before observing and clicking. Browser clicks
+require its explicit `window_id`. Follow the [window and browser guide](docs/browser.md)
+for screenshots, calibration, and verified clicks. Ctrl+Alt+F9 stops input in
+desktop or browser mode until KMM is restarted.
 
-Window selection/activation, screenshots, multiple-monitor control, and additional
-browser actions are **pending**, not available tools. See the
+Multiple-monitor control and additional browser actions remain **pending**. See the
 [specification and priorities](docs/agents/specification.md#pending-deliveries).
 
 ## AI Coding Assistant

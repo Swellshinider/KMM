@@ -8,8 +8,10 @@ Provide an efficient local MCP interface for LLMs to observe a dedicated browser
 act through OS input, and verify results. Structured observation is the primary
 path; smooth trajectories and browser `isTrusted` are not proof of human origin.
 
-Implemented: four mouse tools over stdio/loopback HTTP and two opt-in Windows
-browser tools (`observe_browser`, `click_element`). The browser is launched
+Implemented: four mouse tools over stdio/loopback HTTP, four opt-in Windows
+desktop tools (`list_windows`, `activate_window`, `move_window_to_primary`, `capture_window`), and two opt-in
+browser tools (`observe_browser`, `click_element`). `--desktop` enables the desktop
+tools; `--browser-cdp-port` also enables browser tools. The browser is launched
 separately with a disposable profile. CDP observes; Enigo moves and clicks.
 Calibration and element/document checks precede input, and a text postcondition
 verifies a click. See [browser behavior](../browser.md) for the exact contract.
@@ -25,29 +27,38 @@ verifies a click. See [browser behavior](../browser.md) for the exact contract.
 - Preserve Windows privilege boundaries; window activation must report its actual
   outcome and must not imply that elevation restrictions can always be overcome.
 
-## Pending deliveries
+## Window delivery and acceptance
 
-These are backlog items only. Tool names and detailed APIs remain to be designed.
-The suggested next delivery combines priorities 1–3; priority 4 depends on a
-consistent coordinate model, and priority 5 builds on reliable target selection.
+The interfaces below implement priorities 1–3. The current release passed scripted
+Chrome desktop evaluation over both transports; [validation evidence](../development.md#windows-desktop-delivery-2026-10-25)
+separates those trials from simulated tests and remaining model-driven/manual checks.
 
 ### 1. Discover and select windows
 
-- [ ] List eligible windows with title, application/process, bounds, monitor,
+- [x] List eligible windows with title, application/process, bounds, monitor,
   minimized state, and foreground state.
-- [ ] Return stable window references with lifetime validation; reject stale or
+- [x] Return stable window references with lifetime validation; reject stale or
   ambiguous targets instead of choosing a similarly named replacement.
-- [ ] Bind browser actions to the selected dedicated browser window.
+- [x] Bind browser actions to the selected dedicated browser window.
+
+`list_windows` returns server-instance opaque IDs, native/process identity checks,
+and destruction tracking. Every activation, capture, and browser click has an
+explicit `window_id`; there is no implicit per-session selection. Browser clicks
+remain restricted to one window in the connected dedicated profile.
 
 Acceptance: the LLM identifies and selects the disposable Chrome window among
 multiple applications and browser windows without user-prepared focus.
 
 ### 2. Activate windows and verify focus
 
-- [ ] Attempt activation through supported Windows APIs and restore a minimized
+- [x] Attempt activation through supported Windows APIs and restore a minimized
   selected window where permitted.
-- [ ] Confirm the exact foreground window before movement and pressure.
-- [ ] Return a clear activation/privilege failure without clicking another app.
+- [x] Confirm the exact foreground window before movement and pressure.
+- [x] Return a clear activation/privilege failure without clicking another app.
+
+`activate_window` has a two-second deadline, uses supported restore/foreground
+APIs, and succeeds only after the exact target is foreground. It shares the input
+worker and cancellation. Browser clicks never activate a target implicitly.
 
 Acceptance: start with another application in the foreground, activate the test
 browser, and confirm its identity. Also exercise denied activation and focus loss;
@@ -55,16 +66,30 @@ neither case may send a click to the wrong window.
 
 ### 3. Capture window and region screenshots
 
-- [ ] Capture the selected window or a bounded region for visual ambiguity,
+- [x] Capture the selected window or a bounded region for visual ambiguity,
   canvas, and controls without useful accessibility labels.
-- [ ] Include capture time, target identity, image dimensions, coordinate origin,
+- [x] Include capture time, target identity, image dimensions, coordinate origin,
   monitor identity, and scale needed to map image points to desktop coordinates.
-- [ ] Bound image size/cost and indicate unavailable, stale, or occluded capture
-  conditions rather than treating an image as current proof of focus.
+- [x] Bound image size/cost and report unavailable or stale capture conditions
+  rather than treating an image as current proof of focus.
+
+`capture_window` uses Windows Graphics Capture on Windows 10 version 1903+ to
+capture covered windows without changing focus. Regions use physical pixels
+relative to the captured window. Capture requires primary-monitor bounds, rejects
+minimized/changing targets, and runs separately from input. Defaults are PNG,
+64 MiB source buffers, 1600-pixel longest output edge, 2 MiB encoded output, and a
+two-second request deadline. Metadata defines image-to-desktop mapping. Protected
+or omitted pixels cannot always be detected and are never claimed complete proof
+of a control's current state. See the [exact contract](../browser.md#desktop-window-tools).
 
 Acceptance: the LLM requests a screenshot for an ambiguous local control, locates
 it, and confirms the action result. Ordinary labelled controls remain usable via
 structured observations without mandatory screenshots.
+
+## Pending deliveries
+
+Multiple-monitor input/capture and additional browser actions remain backlog
+items. Their detailed APIs are not settled by the current window delivery.
 
 ### 4. Support two or more monitors
 
@@ -91,7 +116,7 @@ Acceptance: complete a disposable local flow involving tab selection, navigation
 field entry, scrolling, and a final verified click without stale references or
 automatic repetition of uncertain actions.
 
-## Combined next-delivery acceptance
+## Combined desktop-delivery acceptance
 
 Start with another application focused. Discover the dedicated Chrome window,
 activate and verify it, capture its window when needed, observe the target, click,
@@ -101,9 +126,9 @@ primary-monitor constraint until priority 4 is implemented and validated.
 
 ## Remaining design questions and validation
 
-Choose exact window-reference lifetimes, screenshot format/size limits, activation
-timeouts, monitor-spanning behavior, and field-input semantics during the relevant
-implementation. These proposals do not settle those API decisions.
+Monitor-spanning behavior and field-input semantics remain to be designed when
+the corresponding backlog work is implemented. Current capture refuses windows
+outside the primary monitor; IDs expire on window destruction/identity change.
 
 Complete real desktop checks for Edge, focus/overlay behavior, hotkey activation,
 page zoom, mixed display scales, and cancellation after pressure as applicable.

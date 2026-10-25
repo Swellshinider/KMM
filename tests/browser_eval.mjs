@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const timeoutMs = 15000;
@@ -18,10 +19,12 @@ const help = `Opt-in KMM browser evaluation (Windows, Node 24+, desktop required
   node tests/browser_eval.mjs --browser edge --transport http --binary target/release/kernel-mouse-move.exe
   node tests/browser_eval.mjs --self-test
 
-Opens one disposable visible window on the primary monitor. Keep it focused.
+Opens a disposable browser and scratch window on the primary monitor.
+Discovers and activates its own windows; no prepared focus is required.
 Ctrl+Alt+F9 stops KMM input. No personal browser profile is opened.
 Profiles and JSONL reports remain under target/browser-eval/.
 --browser is chrome (default) or edge; --transport is stdio, http, or both (default).
+Each transport gets a fresh browser profile, scratch window, and report.
 `;
 
 function options(args) {
@@ -43,6 +46,38 @@ function decodeTool(result) {
   assert(!result.isError, `MCP tool failed: ${result.content?.find(item => item.type === 'text')?.text || 'no diagnostic'}`);
   if (result.structuredContent !== undefined) return result.structuredContent;
   return JSON.parse(result.content.find(item => item.type === 'text').text);
+}
+
+function decodeCapture(result, windowId) {
+  const metadata = decodeTool(result);
+  assert.equal(metadata.window_id, windowId);
+  const image = result.content.find(item => item.type === 'image');
+  assert.equal(image?.mimeType, 'image/png');
+  const png = Buffer.from(image.data, 'base64');
+  assert(png.length <= 2 * 1024 * 1024, 'Capture exceeds its PNG limit');
+  assert.deepEqual(png.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  assert.equal(png.readUInt32BE(16), metadata.width);
+  assert.equal(png.readUInt32BE(20), metadata.height);
+  assert(Math.max(metadata.width, metadata.height) <= 1600);
+  assert(metadata.width > 0 && metadata.height > 0);
+  assert.equal(metadata.scale_x, metadata.crop.width / metadata.width);
+  assert.equal(metadata.scale_y, metadata.crop.height / metadata.height);
+  assert(metadata.captured_at_unix_ms > 0 && metadata.frame_system_relative_100ns > 0);
+  const chunks = [];
+  for (let offset = 8; offset < png.length;) {
+    assert(offset + 12 <= png.length, 'Truncated PNG chunk');
+    const length = png.readUInt32BE(offset);
+    assert(offset + length + 12 <= png.length, 'Invalid PNG chunk length');
+    if (png.toString('ascii', offset + 4, offset + 8) === 'IDAT') chunks.push(png.subarray(offset + 8, offset + 8 + length));
+    offset += length + 12;
+  }
+  return { metadata, png, scanlines: inflateSync(Buffer.concat(chunks)) };
+}
+
+function ownedWindow(listed, pid) {
+  const matches = listed.windows.filter(window => window.pid === pid);
+  assert.equal(matches.length, 1, `Expected one eligible window in owned process ${pid}`);
+  return matches[0];
 }
 
 function decodeHttp(body, type, id) {
@@ -78,6 +113,86 @@ async function terminate(child) {
   const exited = once(child, 'exit').catch(() => {});
   child.kill();
   await Promise.race([exited, sleep(2000)]);
+}
+
+async function scratchWindow(directory) {
+  const mailboxDirectory = await mkdtemp(join(directory, 'scratch-'));
+  const mailbox = join(mailboxDirectory, 'command.json');
+  const script = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object Windows.Forms.Form
+$form.Text = 'KMM disposable scratch'
+$form.StartPosition = 'Manual'
+$form.Bounds = New-Object Drawing.Rectangle(40, 40, 600, 400)
+$form.BackColor = [Drawing.Color]::Magenta
+$form.FormBorderStyle = 'None'
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 30
+$script:lastCommand = 0
+$timer.Add_Tick({
+  if (-not [IO.File]::Exists($env:KMM_EVAL_SCRATCH_COMMAND_FILE)) { return }
+  try { $command = [IO.File]::ReadAllText($env:KMM_EVAL_SCRATCH_COMMAND_FILE) | ConvertFrom-Json } catch { return }
+  if ($command.id -le $script:lastCommand) { return }
+  $script:lastCommand = $command.id
+  switch ($command.action) {
+    'show' { $form.TopMost = $false; $form.Show() }
+    'cover' {
+      $form.Bounds = New-Object Drawing.Rectangle($command.bounds.x, $command.bounds.y, $command.bounds.width, $command.bounds.height)
+      $form.TopMost = $true
+      $form.Show()
+      $form.Activate()
+    }
+    'hide' { $form.TopMost = $false }
+    'close' { $form.Close() }
+    default { throw 'Unknown scratch command' }
+  }
+  [Console]::WriteLine((@{ id = $command.id; done = $true } | ConvertTo-Json -Compress))
+})
+$form.Add_Shown({ [Console]::WriteLine((@{ ready = $true; pid = $PID } | ConvertTo-Json -Compress)) })
+$timer.Start()
+try { [Windows.Forms.Application]::Run($form) } finally { $timer.Dispose(); $form.Dispose() }
+`;
+  const child = startProcess('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-Command', script], {
+    env: { ...process.env, KMM_EVAL_SCRATCH_COMMAND_FILE: mailbox },
+  });
+  const responses = new Map();
+  let ready = false;
+  let diagnostics = '';
+  child.stderr.on('data', bytes => { diagnostics = `${diagnostics}${bytes}`.slice(-1500); });
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => {
+    const response = JSON.parse(line);
+    if (response.ready) ready = response.pid;
+    else responses.set(response.id, response);
+  });
+  let nextId = 0;
+  let closed = false;
+  const scratch = {
+    child,
+    pid: await until(() => {
+      if (child.startError) throw child.startError;
+      if (child.exitCode !== null) throw new Error(`Scratch window exited (${child.exitCode}): ${diagnostics}`);
+      return ready;
+    }, 'scratch window').catch(async error => { lines.close(); await terminate(child); throw error; }),
+    async command(action, extra = {}) {
+      const id = ++nextId;
+      await writeFile(mailbox, JSON.stringify({ id, action, ...extra }));
+      await until(() => {
+        if (child.exitCode !== null) throw new Error(`Scratch window exited (${child.exitCode}): ${diagnostics}`);
+        return responses.has(id);
+      }, `scratch ${action}`);
+      responses.delete(id);
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (child.exitCode === null) await this.command('close').catch(() => {});
+      lines.close();
+      await terminate(child);
+    },
+  };
+  return scratch;
 }
 
 async function closeOwnedBrowser(profile, browser, connection) {
@@ -220,7 +335,7 @@ class Mcp {
     await this.notify('notifications/initialized');
     const listed = await this.request('tools/list');
     const names = listed.tools.map(tool => tool.name).sort();
-    for (const name of ['get_mouse_position', 'move_mouse', 'click_mouse', 'scroll_mouse', 'observe_browser', 'click_element']) {
+    for (const name of ['get_mouse_position', 'move_mouse', 'click_mouse', 'scroll_mouse', 'observe_browser', 'click_element', 'list_windows', 'activate_window', 'capture_window', 'move_window_to_primary']) {
       assert(names.includes(name), `Missing MCP tool: ${name}`);
     }
   }
@@ -325,13 +440,14 @@ async function fixtureServer() {
 
 function references(state) {
   assert.equal(typeof state.current_tab, 'string', 'observe_browser must identify current_tab');
+  assert.equal(typeof state.window_id, 'string', 'observe_browser must identify window_id');
   const target = state.elements.find(element => element.role === 'button' && element.name === 'Increment counter');
   const counter = state.elements.find(element => element.role === 'status' && element.name === 'Counter');
   assert(target && counter, 'Observation must include the labelled button and status region');
-  return { tab_id: state.current_tab, element_id: target.element_id, counter_id: counter.element_id };
+  return { window_id: state.window_id, tab_id: state.current_tab, element_id: target.element_id, counter_id: counter.element_id };
 }
 
-async function runSuite(mcp, fixture, transport, report) {
+async function runSuite(mcp, fixture, transport, report, desktop) {
   let successes = 0;
   let firstClickReference;
   const setup = async config => {
@@ -343,7 +459,7 @@ async function runSuite(mcp, fixture, transport, report) {
     await mcp.tool('move_mouse', { x: 20, y: 20, duration_ms: 100 });
   };
   const click = (ref, text = 'Count: 1') => mcp.tool('click_element', {
-    tab_id: ref.tab_id, element_id: ref.element_id, expect: { element_id: ref.counter_id, text },
+    window_id: ref.window_id, tab_id: ref.tab_id, element_id: ref.element_id, expect: { element_id: ref.counter_id, text },
   });
   const trial = async (name, operation) => {
     const began = performance.now();
@@ -368,6 +484,85 @@ async function runSuite(mcp, fixture, transport, report) {
     assert.equal(received.clicks, 0);
     assert.equal(received.events.filter(event => event.type === 'pointerdown').length, 0);
   };
+
+  let selected;
+  let scratch;
+  await trial('discover owned windows and activate browser from another application', async () => {
+    const listed = await mcp.tool('list_windows');
+    selected = ownedWindow(listed, desktop.browserPid);
+    scratch = ownedWindow(listed, desktop.scratch.pid);
+    assert(selected.primary_supported, 'Owned browser must lie wholly on the primary display');
+    assert.equal((await mcp.tool('activate_window', { window_id: scratch.window_id })).foreground, true);
+    assert.equal(ownedWindow(await mcp.tool('list_windows'), desktop.scratch.pid).foreground, true);
+    const activated = await mcp.tool('activate_window', { window_id: selected.window_id });
+    assert.equal(activated.window_id, selected.window_id);
+    assert.equal(activated.foreground, true);
+    assert.equal(references(await mcp.tool('observe_browser')).window_id, selected.window_id);
+    return { window_id: selected.window_id, activated: true };
+  });
+  await trial('native window screenshot and bounded region metadata', async () => {
+    const full = decodeCapture(await mcp.request('tools/call', { name: 'capture_window', arguments: { window_id: selected.window_id } }), selected.window_id);
+    await writeFile(join(desktop.directory, `${transport}-window.png`), full.png);
+    const region = { x: 30, y: 160, width: 64, height: 64 };
+    const crop = decodeCapture(await mcp.request('tools/call', { name: 'capture_window', arguments: { window_id: selected.window_id, region } }), selected.window_id);
+    assert.deepEqual(crop.metadata.crop, region);
+    assert.equal(crop.metadata.desktop_x, selected.bounds.x + region.x);
+    assert.equal(crop.metadata.desktop_y, selected.bounds.y + region.y);
+    assert.equal(crop.metadata.width, region.width);
+    assert.equal(crop.metadata.height, region.height);
+    return { png_bytes: full.png.length, width: full.metadata.width, height: full.metadata.height, crop: crop.metadata };
+  });
+  await trial('covered capture retains target pixels without changing focus', async () => {
+    const region = { x: 30, y: 160, width: 64, height: 64 };
+    const capture = async windowId => decodeCapture(await mcp.request('tools/call', { name: 'capture_window', arguments: { window_id: windowId, region } }), windowId);
+    const before = await capture(selected.window_id);
+    await desktop.scratch.command('cover', { bounds: selected.bounds });
+    try {
+      await mcp.tool('activate_window', { window_id: scratch.window_id });
+      const covered = await capture(selected.window_id);
+      const cover = await capture(scratch.window_id);
+      assert.deepEqual(covered.scanlines, before.scanlines, 'Covered target crop must retain its own pixels');
+      assert.notDeepEqual(covered.scanlines, cover.scanlines, 'Capture must not substitute covering-window pixels');
+      assert.equal(ownedWindow(await mcp.tool('list_windows'), desktop.scratch.pid).foreground, true);
+      await writeFile(join(desktop.directory, `${transport}-covered-crop.png`), covered.png);
+      return { foreground_unchanged: true, retained_target_pixels: true };
+    } finally {
+      await desktop.scratch.command('show');
+      await mcp.tool('activate_window', { window_id: selected.window_id });
+    }
+  });
+  await trial('minimized capture refuses and activation restores exact target', async () => {
+    await desktop.browser.call('Browser.setWindowBounds', { windowId: desktop.browserWindowId, bounds: { windowState: 'minimized' } });
+    await until(async () => ownedWindow(await mcp.tool('list_windows'), desktop.browserPid).minimized, 'minimized browser');
+    const refused = await mcp.request('tools/call', { name: 'capture_window', arguments: { window_id: selected.window_id } });
+    assert.equal(refused.isError, true);
+    const restored = await mcp.tool('activate_window', { window_id: selected.window_id });
+    assert.equal(restored.minimized, false);
+    assert.equal(restored.foreground, true);
+    return { minimized_capture_refused: true, restored: true };
+  });
+  await trial('wrong window binding and lost foreground refuse browser pressure', async () => {
+    await setup();
+    const ref = references(await mcp.tool('observe_browser'));
+    await assertNoClick(await click({ ...ref, window_id: scratch.window_id }));
+    await desktop.scratch.command('show');
+    try {
+      await mcp.tool('activate_window', { window_id: scratch.window_id });
+      await assertNoClick(await click(ref));
+      return { wrong_window_refused: true, lost_foreground_refused: true };
+    } finally {
+      await desktop.scratch.command('show');
+      await mcp.tool('activate_window', { window_id: selected.window_id });
+    }
+  });
+  await trial('closed window reference is rejected', async () => {
+    await desktop.scratch.close();
+    for (const name of ['activate_window', 'capture_window']) {
+      const result = await mcp.request('tools/call', { name, arguments: { window_id: scratch.window_id } });
+      assert.equal(result.isError, true, `${name} must reject a destroyed target`);
+    }
+    return { stale_reference_rejected: true };
+  });
 
   await trial('compact observation and stable identifiers', async () => {
     await setup();
@@ -512,7 +707,7 @@ async function runSuite(mcp, fixture, transport, report) {
     await park(); await setup();
     const ref = references(await mcp.tool('observe_browser'));
     const action = mcp.startTool('click_element', {
-      tab_id: ref.tab_id, element_id: ref.element_id, expect: { element_id: ref.counter_id, text: 'Count: 1' },
+      window_id: ref.window_id, tab_id: ref.tab_id, element_id: ref.element_id, expect: { element_id: ref.counter_id, text: 'Count: 1' },
     });
     const settled = action.promise.then(value => ({ response: value }), error => ({ response_error: error.message }));
     try {
@@ -554,9 +749,9 @@ async function run(config) {
   const profile = join(directory, 'profile');
   await mkdir(profile);
   const { server, url } = await fixtureServer();
-  let browser, fixture, browserCdp, mcp;
+  let browser, fixture, browserCdp, mcp, scratch;
   try {
-    console.log(`Opening disposable ${config.browser}. Keep the test window focused; Ctrl+Alt+F9 stops KMM input.`);
+    console.log(`Opening disposable ${config.browser} and scratch windows; Ctrl+Alt+F9 stops KMM input.`);
     browser = startProcess(executable, [
       `--user-data-dir=${profile}`, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
       '--no-first-run', '--no-default-browser-check', '--new-window', '--window-position=40,40', '--window-size=1100,800', url,
@@ -576,30 +771,36 @@ async function run(config) {
       return targets.find(target => target.type === 'page' && target.url === url)?.webSocketDebuggerUrl;
     }, 'fixture tab');
     fixture = await Cdp.connect(pageEndpoint);
-    await until(async () => { try { return await fixture.evaluate('Boolean(window.kmmEval) && document.hasFocus()'); } catch { return false; } }, 'focused fixture tab');
+    await until(async () => { try { return await fixture.evaluate('Boolean(window.kmmEval)'); } catch { return false; } }, 'fixture tab');
+    const processes = await browserCdp.call('SystemInfo.getProcessInfo');
+    const browserProcesses = processes.processInfo.filter(process => process.type === 'browser');
+    assert.equal(browserProcesses.length, 1, 'Dedicated CDP endpoint must identify one browser process');
+    const browserPid = browserProcesses[0].id;
+    assert(Number.isInteger(browserPid) && browserPid > 0);
+    const targetId = new URL(pageEndpoint).pathname.split('/').at(-1);
+    const { windowId: browserWindowId } = await browserCdp.call('Browser.getWindowForTarget', { targetId });
     const version = await browserCdp.call('Browser.getVersion');
     const viewport = await fixture.evaluate('({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio })');
     await appendFile(report, `${JSON.stringify({ environment: true, browser: config.browser, browser_version: version.product, viewport })}\n`);
-    const screenshot = await fixture.call('Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false });
-    await writeFile(join(directory, 'baseline.png'), Buffer.from(screenshot.data, 'base64'));
-    const transports = config.transport === 'both' ? ['stdio', 'http'] : [config.transport];
-    let passed = 0;
-    for (const transport of transports) {
-      const args = ['--browser-cdp-port', String(port)];
-      if (transport === 'http') args.push('--http', '--port', '0');
-      mcp = new Mcp(startProcess(config.binary, args), transport);
-      await mcp.initialize();
-      passed += await runSuite(mcp, fixture, transport, report);
-      await mcp.close();
-      mcp = null;
-    }
-    const skipped = ['other Windows display scales', 'page zoom 125%', 'foreground loss/native overlay', 'secondary-monitor refusal', 'cancellation after pressure', 'global hotkey'];
-    if (!transports.includes('http')) skipped.push('HTTP session deletion during movement');
-    await appendFile(report, `${JSON.stringify({ summary: true, passed, browser: config.browser, transports, skipped })}\n`);
+    const transport = config.transport;
+    const args = ['--browser-cdp-port', String(port)];
+    if (transport === 'http') args.push('--http', '--port', '0');
+    mcp = new Mcp(startProcess(config.binary, args), transport);
+    await mcp.initialize();
+    scratch = await scratchWindow(directory);
+    const passed = await runSuite(mcp, fixture, transport, report, { scratch, browser: browserCdp, browserPid, browserWindowId, directory });
+    await scratch.close();
+    scratch = null;
+    await mcp.close();
+    mcp = null;
+    const skipped = ['other Windows display scales', 'page zoom 125%', 'forced activation denial', 'focus loss during pressure', 'secondary-monitor refusal', 'cancellation after pressure', 'global hotkey', 'protected/unavailable capture'];
+    if (transport !== 'http') skipped.push('HTTP session deletion during movement');
+    await appendFile(report, `${JSON.stringify({ summary: true, passed, browser: config.browser, transports: [transport], skipped })}\n`);
     console.log(`${passed} checks passed. Report: ${report}`);
     console.log(`Not checked by this runner: ${skipped.join('; ')}.`);
     console.log('isTrusted is recorded as an observation; it does not prove human origin.');
   } finally {
+    if (scratch) await scratch.close();
     if (mcp) await mcp.close();
     if (fixture) fixture.close();
     await closeOwnedBrowser(profile, browser, browserCdp);
@@ -620,12 +821,32 @@ async function selfTest() {
   assert.deepEqual(decodeTool({ structuredContent: { count: 1 } }), { count: 1 });
   assert.deepEqual(decodeTool({ content: [{ type: 'text', text: '{"count":1}' }] }), { count: 1 });
   assert.throws(() => decodeTool({ isError: true, content: [{ type: 'text', text: 'expected failure' }] }));
-  const state = { current_tab: 'tab', elements: [
+  const state = { window_id: 'window', current_tab: 'tab', elements: [
     { element_id: 'button', role: 'button', name: 'Increment counter' },
     { element_id: 'status', role: 'status', name: 'Counter' },
   ] };
-  assert.deepEqual(references(state), { tab_id: 'tab', element_id: 'button', counter_id: 'status' });
+  assert.deepEqual(references(state), { window_id: 'window', tab_id: 'tab', element_id: 'button', counter_id: 'status' });
   assert.throws(() => references({ ...state, current_tab: null }));
+  assert.throws(() => references({ ...state, window_id: null }));
+  assert.equal(ownedWindow({ windows: [{ pid: 4, window_id: 'owned' }, { pid: 5, window_id: 'other' }] }, 4).window_id, 'owned');
+  assert.throws(() => ownedWindow({ windows: [] }, 4));
+  assert.throws(() => ownedWindow({ windows: [{ pid: 4 }, { pid: 4 }] }, 4));
+  const chunk = (type, bytes) => {
+    const result = Buffer.alloc(bytes.length + 12);
+    result.writeUInt32BE(bytes.length);
+    result.write(type, 4, 'ascii');
+    bytes.copy(result, 8);
+    return result;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1, 0); header.writeUInt32BE(1, 4);
+  header[8] = 8; header[9] = 6;
+  const scanline = Buffer.from([0, 255, 0, 255, 255]);
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(scanline)), chunk('IEND', Buffer.alloc(0))]);
+  const capture = { structuredContent: { window_id: 'window', width: 1, height: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, scale_x: 1, scale_y: 1, captured_at_unix_ms: 1, frame_system_relative_100ns: 1 }, content: [{ type: 'image', mimeType: 'image/png', data: png.toString('base64') }] };
+  assert.deepEqual(decodeCapture(capture, 'window').scanlines, scanline);
+  assert.throws(() => decodeCapture(capture, 'wrong-window'));
+  assert.throws(() => decodeCapture({ ...capture, structuredContent: { ...capture.structuredContent, width: 2 } }, 'window'));
   const messages = [];
   const mcp = Object.assign(Object.create(Mcp.prototype), {
     child: { startError: null, stdin: { write: message => { messages.push(JSON.parse(message)); } } },
@@ -697,7 +918,10 @@ try {
   const config = options(process.argv.slice(2));
   if (config.help) console.log(help);
   else if (config.selfTest) await selfTest();
-  else await run(config);
+  else {
+    const transports = config.transport === 'both' ? ['stdio', 'http'] : [config.transport];
+    for (const transport of transports) await run({ ...config, transport });
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

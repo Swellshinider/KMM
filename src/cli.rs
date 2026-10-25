@@ -13,8 +13,10 @@ Usage:
 Options:
   --http         Listen on 127.0.0.1 only, never on other interfaces
   --port PORT    HTTP port, 0-65535 (0 picks a free port); requires --http
+  --desktop      Enable Windows window discovery, activation, and screenshots.
+                 Ctrl+Alt+F9 stops input until the server is restarted.
   --browser-cdp-port PORT
-                 Enable Windows browser tools through CDP on 127.0.0.1:PORT.
+                 Enable Windows browser and desktop tools through CDP on 127.0.0.1:PORT.
                  Start a dedicated Chrome/Edge profile separately.
                  Ctrl+Alt+F9 stops input until the server is restarted.
   -h, --help     Show this help
@@ -35,10 +37,12 @@ pub(crate) enum Mode {
 pub(crate) struct Config {
     pub mode: Mode,
     pub browser_cdp_port: Option<u16>,
+    pub desktop: bool,
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
     let (mut http, mut port, mut browser_cdp_port) = (false, None, None);
+    let mut desktop = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -46,10 +50,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Config, St
                 return Ok(Config {
                     mode: Mode::Help,
                     browser_cdp_port: None,
+                    desktop: false,
                 });
             }
             "--http" if http => return Err("--http was given more than once".into()),
             "--http" => http = true,
+            "--desktop" if desktop => return Err("--desktop was given more than once".into()),
+            "--desktop" => desktop = true,
             "--port" if port.is_some() => return Err("--port was given more than once".into()),
             "--port" => {
                 let value = args.next().ok_or("--port requires a value")?;
@@ -79,6 +86,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Config, St
     if browser_cdp_port.is_some() {
         return Err("Browser tools currently require Windows".into());
     }
+    #[cfg(not(windows))]
+    if desktop {
+        return Err("Desktop tools currently require Windows".into());
+    }
     let mode = match (http, port) {
         (true, port) => Mode::Http {
             port: port.unwrap_or(DEFAULT_PORT),
@@ -89,6 +100,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Config, St
     Ok(Config {
         mode,
         browser_cdp_port,
+        desktop: desktop || browser_cdp_port.is_some(),
     })
 }
 
@@ -125,6 +137,7 @@ mod tests {
             &["--http", "--port", "-1"],
             &["--http", "--port", "abc"],
             &["--http", "--http"],
+            &["--desktop", "--desktop"],
             &["--browser-cdp-port"],
             &["--browser-cdp-port", "0"],
             &["--browser-cdp-port", "65536"],
@@ -155,7 +168,8 @@ mod tests {
                 parsed.unwrap(),
                 Config {
                     mode: expected_mode,
-                    browser_cdp_port: Some(9222)
+                    browser_cdp_port: Some(9222),
+                    desktop: true,
                 }
             );
             #[cfg(not(windows))]
@@ -163,6 +177,18 @@ mod tests {
                 let _ = expected_mode;
                 assert!(parsed.unwrap_err().contains("Windows"));
             }
+        }
+    }
+
+    #[test]
+    fn desktop_is_independent_opt_in_and_platform_scoped() {
+        assert!(!parse(Vec::<String>::new()).unwrap().desktop);
+        for args in [vec!["--desktop"], vec!["--http", "--desktop"]] {
+            let parsed = parse(args.into_iter().map(String::from));
+            #[cfg(windows)]
+            assert!(parsed.unwrap().desktop);
+            #[cfg(not(windows))]
+            assert!(parsed.unwrap_err().contains("Windows"));
         }
     }
 }

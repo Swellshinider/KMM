@@ -23,6 +23,26 @@ use crate::{
 use crate::browser_action::{
     BrowserService, ClickResult, ElementClickParams, ObserveParams, ObservedBrowser,
 };
+#[cfg(windows)]
+use crate::{
+    capture::{CaptureMetadata, CaptureService, Region},
+    desktop::{DesktopService, WindowInfo, WindowList},
+};
+
+#[cfg(windows)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WindowParams {
+    window_id: String,
+}
+
+#[cfg(windows)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CaptureParams {
+    window_id: String,
+    region: Option<Region>,
+}
 
 pub(crate) struct DisconnectReader<R> {
     pub inner: R,
@@ -105,6 +125,10 @@ pub(crate) struct MouseServer {
     sessions: Sessions,
     #[cfg(windows)]
     browser: Option<BrowserService>,
+    #[cfg(windows)]
+    desktop: Option<DesktopService>,
+    #[cfg(windows)]
+    capture: CaptureService,
     tool_router: ToolRouter<Self>,
 }
 
@@ -116,6 +140,10 @@ impl MouseServer {
             sessions: Sessions::default(),
             #[cfg(windows)]
             browser: None,
+            #[cfg(windows)]
+            desktop: None,
+            #[cfg(windows)]
+            capture: CaptureService::new(),
             tool_router: Self::tool_router(),
         }
     }
@@ -220,6 +248,132 @@ impl MouseServer {
 }
 
 #[cfg(windows)]
+#[tool_router(router = desktop_tool_router)]
+impl MouseServer {
+    pub(crate) fn with_desktop(mut self, desktop: Option<DesktopService>) -> Self {
+        if desktop.is_some() {
+            self.tool_router += Self::desktop_tool_router();
+        }
+        self.desktop = desktop;
+        self
+    }
+
+    async fn desktop_request<T>(
+        &self,
+        context: RequestContext<RoleServer>,
+        request: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let deleted = self.sessions.deleted(&context.extensions);
+        tokio::select! {
+            biased;
+            () = context.ct.cancelled() => Err("Desktop request cancelled".into()),
+            () = async {
+                match deleted {
+                    Some(deleted) => deleted.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => Err("Desktop request cancelled: session closed".into()),
+            result = request => result,
+        }
+    }
+
+    #[tool(
+        description = "List visible top-level application windows, including minimized windows, with opaque references, process, bounds, monitor, DPI and focus. References expire when the window closes; never substitute by title.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_windows(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<WindowList>, String> {
+        let desktop = self.desktop.as_ref().ok_or("Desktop tools are disabled")?;
+        self.desktop_request(context, desktop.list())
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Restore and attempt to activate an explicitly referenced window. Success requires that exact window to become foreground. Windows may refuse activation; never assume focus from a request alone.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn activate_window(
+        &self,
+        Parameters(params): Parameters<WindowParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<WindowInfo>, String> {
+        let desktop = self.desktop.as_ref().ok_or("Desktop tools are disabled")?;
+        let cancelled = context.ct.child_token();
+        self.desktop_request(context, async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let target = desktop.resolve(&params.window_id).await?;
+                let mut tx = self.mouse.transaction(cancelled).await?;
+                tx.activate(target).await.map(Json)
+            })
+            .await
+            .map_err(|_| "Window activation timed out, including input queue wait".to_string())?
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Capture a referenced primary-monitor window, including covered content, without changing focus. Optional region is in physical pixels relative to the window. Returns PNG plus timing and coordinate mapping; an image is not proof of focus or click safety. Minimized or unavailable targets fail.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<CaptureMetadata>(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn capture_window(
+        &self,
+        Parameters(params): Parameters<CaptureParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResult, String> {
+        let desktop = self.desktop.as_ref().ok_or("Desktop tools are disabled")?;
+        let cancelled = context.ct.child_token();
+        self.desktop_request(context, async {
+            let target = desktop.resolve(&params.window_id).await?;
+            let captured = self
+                .capture
+                .capture(target, params.region, cancelled)
+                .await?;
+            let metadata = rmcp::serde_json::to_value(&captured.metadata)
+                .map_err(|_| "Cannot serialize screenshot metadata")?;
+            let text = rmcp::model::ContentBlock::json(&metadata)
+                .map_err(|_| "Cannot serialize screenshot metadata")?;
+            let mut result = rmcp::model::CallToolResult::success(vec![
+                text,
+                rmcp::model::ContentBlock::image(captured.image_base64, "image/png"),
+            ]);
+            result.structured_content = Some(metadata);
+            Ok(result)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Restore and move an explicitly referenced window wholly onto the primary display, without clicking or resizing it. Use when primary_supported is false. Returns verified current bounds; a DPI transition or timeout requires inspecting them again.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn move_window_to_primary(
+        &self,
+        Parameters(params): Parameters<WindowParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<WindowInfo>, String> {
+        let desktop = self.desktop.as_ref().ok_or("Desktop tools are disabled")?;
+        let cancelled = context.ct.child_token();
+        self.desktop_request(context, async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let target = desktop.resolve(&params.window_id).await?;
+                let mut tx = self.mouse.transaction(cancelled).await?;
+                tx.move_window_to_primary(target).await.map(Json)
+            })
+            .await
+            .map_err(|_| {
+                "Window movement timed out, including input queue wait; inspect its current bounds"
+                    .to_string()
+            })?
+        })
+        .await
+    }
+}
+
+#[cfg(windows)]
 #[tool_router(router = browser_tool_router)]
 impl MouseServer {
     pub(crate) fn with_browser(mut self, browser: Option<BrowserService>) -> Self {
@@ -231,7 +385,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Observe the current tab of the dedicated Chrome/Edge window. Returns compact element references, roles, names and bounds. Optional query filters names/text; references expire on navigation or replacement.",
+        description = "Observe the current tab of the dedicated Chrome/Edge window. Activate its window first. Returns its window_id and compact element references, roles, names and bounds. Optional query filters names/text; references expire on navigation or replacement.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn observe_browser(
@@ -254,7 +408,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Move and click a referenced element once using the OS mouse. Requires an expected text change on another referenced element. Separately reports OS dispatch, received click, and confirmed result. Never automatically retry an uncertain click. Calibrate window geometry on the local evaluation page first.",
+        description = "Move and click a referenced element once using the OS mouse in an explicitly referenced dedicated browser window. Activate it first. Requires an expected text change on another referenced element. Separately reports OS dispatch, received click, and confirmed result. Never automatically retry an uncertain click. Calibrate window geometry on the local evaluation page first.",
         annotations(destructive_hint = true, open_world_hint = true)
     )]
     async fn click_element(
@@ -277,7 +431,7 @@ impl ServerHandler for MouseServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            .with_instructions("Local mouse control on the primary display. Read position to discover bounds. Mouse operations are serialized. OS input may affect the focused application; completion does not prove that application acted on it.")
+            .with_instructions("Local mouse control on the primary display. Read position to discover bounds. Mouse operations are serialized. OS input may affect the focused application; completion does not prove that application acted on it. When desktop tools are available, discover and activate the intended window before browser actions, pass its window_id explicitly, and treat screenshots as past observations rather than proof of focus.")
     }
 }
 

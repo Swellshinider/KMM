@@ -9,6 +9,75 @@ use rmcp::{
 use super::*;
 use crate::test_support::{Event, FakeMouse};
 
+#[cfg(windows)]
+#[tokio::test]
+async fn desktop_tools_over_stdio_reject_stale_targets_without_input() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mouse, state) = FakeMouse::new();
+        let (mouse, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (server, client) = tokio::join!(
+            MouseServer::new(mouse)
+                .with_desktop(Some(crate::desktop::DesktopService::fake()))
+                .serve(server_io),
+            ().serve(client_io)
+        );
+        let mut server = server.unwrap();
+        let mut client = client.unwrap();
+        crate::test_support::assert_desktop_tools(&client).await;
+        assert!(state.lock().unwrap().events.is_empty());
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn desktop_cancellation_and_deleted_sessions_stop_before_work_is_polled() {
+    let (mouse, state) = FakeMouse::new();
+    let (mouse, _worker) = MouseClient::spawn(move || Ok(mouse)).unwrap();
+    let handler = MouseServer::new(mouse);
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let (server, client) = tokio::join!(handler.clone().serve(server_io), ().serve(client_io));
+    let mut server = server.unwrap();
+    let mut client = client.unwrap();
+    for session_deleted in [false, true] {
+        let mut context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(1),
+            server.peer().clone(),
+        );
+        if session_deleted {
+            let (parts, ()) = axum::http::Request::builder()
+                .header("mcp-session-id", "deleted")
+                .body(())
+                .unwrap()
+                .into_parts();
+            context.extensions.insert(parts);
+            handler
+                .sessions
+                .deleted(&context.extensions)
+                .unwrap()
+                .cancel();
+        } else {
+            context.ct.cancel();
+        }
+        let polled = std::cell::Cell::new(false);
+        let result = handler
+            .desktop_request(context, async {
+                polled.set(true);
+                Ok(())
+            })
+            .await;
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(!polled.get());
+    }
+    assert!(state.lock().unwrap().events.is_empty());
+    client.close().await.unwrap();
+    server.close().await.unwrap();
+}
+
 fn call(name: &'static str, arguments: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name).with_arguments(arguments.as_object().unwrap().clone())
 }
@@ -23,7 +92,7 @@ fn browser_tool_schemas_require_a_postcondition_and_expose_dispatch_states() {
         .find(|tool| tool.name == "click_element")
         .unwrap();
     let schema = rmcp::serde_json::to_value(&click.input_schema).unwrap();
-    for required in ["tab_id", "element_id", "expect"] {
+    for required in ["window_id", "tab_id", "element_id", "expect"] {
         assert!(
             schema["required"]
                 .as_array()

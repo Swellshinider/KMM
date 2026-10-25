@@ -153,6 +153,10 @@ pub(crate) struct BrowserAction {
 }
 
 impl BrowserClient {
+    pub(crate) async fn pid(&self) -> u32 {
+        self.state.lock().await.pid
+    }
+
     pub(crate) async fn connect(port: u16) -> Result<Self, String> {
         if port == 0 {
             return Err("Browser CDP port must be between 1 and 65535".into());

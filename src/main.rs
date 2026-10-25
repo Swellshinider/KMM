@@ -2,7 +2,11 @@
 mod browser;
 #[cfg(windows)]
 mod browser_action;
+#[cfg(windows)]
+mod capture;
 mod cli;
+#[cfg(windows)]
+mod desktop;
 mod http;
 mod input;
 mod motion;
@@ -54,7 +58,7 @@ fn start(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(windows))]
-    debug_assert!(config.browser_cdp_port.is_none());
+    debug_assert!(config.browser_cdp_port.is_none() && !config.desktop);
     let listener = match config.mode {
         cli::Mode::Http { port } => Some(
             http::bind(port)
@@ -65,17 +69,28 @@ async fn run(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
     };
     let (mouse, worker) = input::MouseClient::spawn(input::system_mouse)?;
     #[cfg(windows)]
-    let (_hotkey, browser) = match config.browser_cdp_port {
-        Some(port) => {
-            let hotkey = native::HotkeyGuard::start(worker.shutdown_token())?;
-            let browser = browser::BrowserClient::connect(port).await?;
-            eprintln!("Browser tools enabled. Ctrl+Alt+F9 stops all input until restart.");
-            (
-                Some(hotkey),
-                Some(browser_action::BrowserService::new(browser)),
-            )
+    let (_hotkey, desktop, browser) = {
+        let hotkey = config
+            .desktop
+            .then(|| native::HotkeyGuard::start(worker.shutdown_token()))
+            .transpose()?;
+        let desktop = config
+            .desktop
+            .then(desktop::DesktopService::new)
+            .transpose()?;
+        let browser = match config.browser_cdp_port {
+            Some(port) => Some(browser_action::BrowserService::new(
+                browser::BrowserClient::connect(port).await?,
+                desktop
+                    .clone()
+                    .ok_or("Desktop service is required for browser tools")?,
+            )),
+            None => None,
+        };
+        if config.desktop {
+            eprintln!("Desktop tools enabled. Ctrl+Alt+F9 stops all input until restart.");
         }
-        None => (None, None),
+        (hotkey, desktop, browser)
     };
     if let Some(listener) = listener {
         eprintln!(
@@ -85,11 +100,10 @@ async fn run(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
         let stop = CancellationToken::new();
         #[cfg(windows)]
         let serve = async {
-            match browser {
-                Some(browser) => {
-                    http::serve_with_browser(listener, mouse, stop.clone(), browser).await
-                }
-                None => http::serve(listener, mouse, stop.clone()).await,
+            if desktop.is_some() {
+                http::serve_with_desktop(listener, mouse, stop.clone(), desktop, browser).await
+            } else {
+                http::serve(listener, mouse, stop.clone()).await
             }
         };
         #[cfg(not(windows))]
@@ -113,7 +127,7 @@ async fn run(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
     };
     let server = server::MouseServer::new(mouse);
     #[cfg(windows)]
-    let server = server.with_browser(browser);
+    let server = server.with_desktop(desktop).with_browser(browser);
     let service = server.serve((stdin, stdout)).await?;
     tokio::select! {
         result = service.waiting() => { result?; }

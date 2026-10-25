@@ -34,7 +34,7 @@ pub(crate) fn system_mouse() -> Result<Enigo, String> {
 }
 
 #[cfg(windows)]
-fn use_physical_pixels() -> Result<(), String> {
+pub(crate) fn use_physical_pixels() -> Result<(), String> {
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
@@ -105,7 +105,18 @@ enum TransactionCommand {
     #[cfg(windows)]
     Geometry {
         pid: u32,
+        target: crate::desktop::WindowTarget,
         reply: oneshot::Sender<Result<ContentGeometry, String>>,
+    },
+    #[cfg(windows)]
+    Activate {
+        target: crate::desktop::WindowTarget,
+        reply: oneshot::Sender<Result<crate::desktop::WindowInfo, String>>,
+    },
+    #[cfg(windows)]
+    MoveWindowToPrimary {
+        target: crate::desktop::WindowTarget,
+        reply: oneshot::Sender<Result<crate::desktop::WindowInfo, String>>,
     },
 }
 
@@ -317,10 +328,26 @@ impl MouseTransaction {
     }
 
     #[cfg(windows)]
-    pub(crate) async fn geometry(&mut self, pid: u32) -> Result<ContentGeometry, String> {
+    pub(crate) async fn geometry(
+        &mut self,
+        pid: u32,
+        target: crate::desktop::WindowTarget,
+    ) -> Result<ContentGeometry, String> {
         let (reply, response) = oneshot::channel();
         self.commands
-            .try_send(TransactionCommand::Geometry { pid, reply })
+            .try_send(TransactionCommand::Geometry { pid, target, reply })
+            .map_err(queue_error)?;
+        self.receive(response).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn activate(
+        &mut self,
+        target: crate::desktop::WindowTarget,
+    ) -> Result<crate::desktop::WindowInfo, String> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(TransactionCommand::Activate { target, reply })
             .map_err(queue_error)?;
         self.receive(response).await
     }
@@ -331,6 +358,18 @@ impl MouseTransaction {
             2 => ClickState::Sent,
             _ => ClickState::Unknown,
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn move_window_to_primary(
+        &mut self,
+        target: crate::desktop::WindowTarget,
+    ) -> Result<crate::desktop::WindowInfo, String> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(TransactionCommand::MoveWindowToPrimary { target, reply })
+            .map_err(queue_error)?;
+        self.receive(response).await
     }
 }
 
@@ -368,6 +407,8 @@ fn run_transaction<M: Mouse>(
     }
     #[cfg(windows)]
     let mut last_target: Option<(ContentGeometry, (i32, i32))> = None;
+    #[cfg(windows)]
+    let mut window_target: Option<crate::desktop::WindowTarget> = None;
     while !cancelled() {
         let command = match request.commands.recv_timeout(Duration::from_millis(8)) {
             Ok(command) => command,
@@ -393,6 +434,10 @@ fn run_transaction<M: Mouse>(
                 let verify = || {
                     #[cfg(windows)]
                     if let Some(guard) = guard {
+                        window_target
+                            .as_ref()
+                            .ok_or("A guarded operation requires a selected window")?
+                            .verify()?;
                         guard.verify(point)?;
                         if matches!(operation, Operation::Click(_)) {
                             let point =
@@ -420,12 +465,33 @@ fn run_transaction<M: Mouse>(
                 let _ = reply.send(result);
             }
             #[cfg(windows)]
-            TransactionCommand::Geometry { pid, reply } => {
+            TransactionCommand::Geometry { pid, target, reply } => {
                 let result = if cancelled() || reply.is_closed() {
                     Err("Mouse operation cancelled".into())
                 } else {
-                    crate::native::ContentGeometry::read(pid)
+                    target
+                        .verify()
+                        .and_then(|()| crate::native::ContentGeometry::read(pid, target.hwnd))
                 };
+                if result.is_ok() {
+                    window_target = Some(target);
+                    last_target = None;
+                }
+                let _ = reply.send(result);
+            }
+            #[cfg(windows)]
+            TransactionCommand::Activate { target, reply } => {
+                let result = crate::desktop::activate(&target, || cancelled() || reply.is_closed());
+                last_target = None;
+                window_target = None;
+                let _ = reply.send(result);
+            }
+            #[cfg(windows)]
+            TransactionCommand::MoveWindowToPrimary { target, reply } => {
+                let result =
+                    crate::desktop::move_to_primary(&target, || cancelled() || reply.is_closed());
+                last_target = None;
+                window_target = None;
                 let _ = reply.send(result);
             }
         }

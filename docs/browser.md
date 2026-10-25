@@ -1,4 +1,4 @@
-# Browser interaction and evaluation
+# Windows desktop and browser interaction
 
 [Documentation index](../README.md#documentation) · [Pending work](agents/specification.md#pending-deliveries)
 
@@ -6,12 +6,72 @@ The optional browser mode observes Chrome/Edge over the Chrome DevTools Protocol
 (CDP), then moves and clicks with the existing Enigo OS backend. It does not use
 CDP input, DOM `click()`, or a browser library's synthetic click helper.
 
-This first delivery supports Windows, one dedicated browser window and the main
+The browser path supports Windows, one dedicated browser window and the main
 document. A second monitor can stay connected; the cursor and the complete browser
 content area must be on the primary display. KMM refuses secondary-display input
 and does not move the cursor back automatically. Iframes, pinch zoom, device
-emulation, keyboard entry, browser navigation tools and screenshots are outside
-this delivery.
+emulation, keyboard entry, and browser navigation tools remain outside this delivery.
+
+## Desktop window tools
+
+Example capture of the disposable evaluation page:
+
+![Native window capture of the disposable browser evaluation page](images/window-capture.png)
+
+Enable desktop tools with `--desktop`, or use `--browser-cdp-port PORT` to enable
+both desktop and browser tools. Neither option changes the default four mouse
+tools. Desktop tools are Windows-only and work over stdio or loopback HTTP.
+
+1. Call `list_windows({})`. It returns `windows` with opaque `window_id`, title,
+   executable basename, PID, physical `bounds`, monitor, DPI, `minimized`,
+   `foreground`, and `primary_supported` metadata. Minimized windows are included;
+   hidden, tool, and DWM-cloaked windows are excluded. Windows on other monitors
+   may be listed, but are unsupported for capture and input.
+2. Choose the intended window and call `activate_window({"window_id":"..."})`.
+   KMM restores a minimized target when permitted, attempts supported Windows
+   activation, and verifies the exact foreground window within two seconds.
+   Windows may deny activation or access across privilege boundaries; a failure
+   does not send a click. Activation and mouse operations share the input worker.
+3. Request `capture_window({"window_id":"..."})` when visual context is needed.
+   For a bounded crop, add `"region":{"x":30,"y":160,"width":64,"height":64}`.
+   Region coordinates are physical pixels relative to the captured window.
+
+Window IDs belong to the running KMM instance. They are invalidated when the
+window is destroyed, becomes ineligible, or its native/process identity changes; titles are never
+used to choose a replacement. A stale ID must be replaced through a new listing.
+Each action receives its target explicitly; there is no remembered session selection.
+
+If the selected window is on another display, call
+`move_window_to_primary({"window_id":"..."})` before capture or mouse input.
+It restores minimized/maximized windows and requests a move to the primary display
+without clicking or requesting a resize. The operation shares the input worker,
+cancellation, and a two-second deadline including queue time. Windows may adjust
+dimensions during a DPI transition; read the returned bounds or list again before
+mapping points. Oversized windows are refused rather than resized automatically.
+This relocates a window; input and capture on secondary monitors remain unsupported.
+
+Capture returns an MCP `image/png` image and matching JSON metadata in structured
+content and text. Metadata includes `window_id`, `captured_at_unix_ms`,
+`frame_system_relative_100ns`, physical `desktop_x`/`desktop_y`, `crop`, full-window
+`source_width`/`source_height`, output `width`/`height`, `monitor`, `dpi`, and
+`scale_x`/`scale_y`. Map an image point with
+`desktop_x + image_x * scale_x` and `desktop_y + image_y * scale_y`.
+
+Windows Graphics Capture captures the selected window even when another window
+covers it. It requires Windows 10 version 1903+ and supported graphics hardware.
+The normal Windows capture border remains enabled. Capture does not activate or
+restore a window, and refuses minimized, stale, unsupported, or changing targets.
+Protected or unavailable content is reported when detectable; capture cannot prove
+that every application rendered useful content. No cached image or desktop-pixel
+fallback is returned. Screenshots may contain the target's visible field contents;
+the structured-observation field exclusion does not apply to images.
+
+The full window must lie on the primary monitor. Source buffers are limited to
+64 MiB; output is proportionally reduced to a longest edge of 1600 pixels and PNG
+output is limited to 2 MiB. An oversized image requires a smaller region. One
+capture runs at a time on a worker separate from input, with a two-second deadline
+and cancellation. A screenshot records a past frame, never current focus or
+permission to click. Native click guards still run immediately before OS input.
 
 ## Start a dedicated browser
 
@@ -41,7 +101,8 @@ Start-Process -FilePath 'C:\Program Files\Google\Chrome\Application\chrome.exe' 
 
 For Edge, replace the executable with its installation path, commonly
 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`.
-Keep this window focused and entirely on the primary display. Do not attach a
+Keep this window entirely on the primary display. Discover its window ID and use
+`activate_window` to focus it before observation and clicks. Do not attach a
 personal profile. Chrome requires a non-default user-data directory for remote
 debugging. [Chrome remote-debugging changes](https://developer.chrome.com/blog/remote-debugging-port)
 
@@ -59,9 +120,9 @@ Host/Origin checks and lack of CORS are unchanged. The fixture never calls MCP
 from browser JavaScript. CDP is a privileged local interface; close this dedicated
 browser when done. KMM does not own or close it.
 
-Browser mode registers **Ctrl+Alt+F9** globally. It stops active and queued mouse
+Desktop and browser modes register **Ctrl+Alt+F9** globally. It stops active and queued mouse
 work and disables further input until KMM is restarted, including the original
-mouse tools. If registration fails, browser mode fails to start. Ctrl+C and MCP
+mouse tools. If registration fails, that mode fails to start. Ctrl+C and MCP
 cancellation still work. Moving the physical mouse is not a stop signal. Read-only
 browser observation can continue after the emergency stop; mouse queries require
 the stopped worker and will fail until restart.
@@ -70,12 +131,14 @@ The Windows-only dependencies are `chromiumoxide` for the CDP connection lifecyc
 `futures-util` for its event stream, and `reqwest` for bounded loopback discovery
 without proxies or redirects. `reqwest` is already a transitive dependency of
 `chromiumoxide`; declaring it directly replaces a custom HTTP parser. These do not
-replace Enigo or add a second input mechanism.
+replace Enigo or add a second input mechanism. Desktop capture uses direct
+`windows` bindings for native Windows Graphics Capture and image encoding; this
+crate was already present transitively in the dependency lockfile.
 
 ## Tools
 
 `observe_browser({"query": "optional name or text"})` identifies the focused tab
-and returns tabs, `current_tab`, `document_id`, `elements`, `truncated` and
+and returns `window_id`, tabs, `current_tab`, `document_id`, `elements`, `truncated` and
 `metrics`. Each element has `element_id`, accessible `role` and `name`, compact
 `text`, `disabled`, `editable` and CSS `bounds`. Controls and status regions are
 included; input values are not. URLs omit credentials, query strings and fragments.
@@ -94,6 +157,7 @@ After observing the fixture, use the returned references:
 
 ```json
 {
+  "window_id": "<window_id>",
   "tab_id": "<current_tab>",
   "element_id": "<Increment counter element_id>",
   "expect": {
@@ -103,7 +167,10 @@ After observing the fixture, use the returned references:
 }
 ```
 
-Pass that object to `click_element`. The expected text is an exact comparison
+Pass that object to `click_element`. Its required `window_id` must identify the
+dedicated window belonging to the connected CDP browser process. Clients using
+the previous click schema must add this field; KMM does not infer or activate a
+window during a click. The expected text is an exact comparison
 after whitespace normalization and must not already match before the click.
 The action deadline is ten seconds, including queueing, preflight, movement and
 confirmation. Each response separates:
@@ -187,8 +254,16 @@ node tests/browser_eval.mjs --browser chrome --transport both
 node tests/browser_eval.mjs --browser edge --transport both
 ```
 
-The runner serves the fixture on loopback, opens only its own disposable profile,
-drives KMM over real MCP, and closes its owned processes. Profiles and JSONL
+The runner serves the fixture on loopback, opens only its own disposable profile
+and scratch window, drives KMM over real MCP, and closes its owned processes.
+`--transport both` runs each transport with a fresh browser/profile, scratch
+window, and report; it does not transfer a focused window between KMM instances. It
+matches windows by the exact owned browser PID obtained from CDP, then tests
+discovery and activation from another application's foreground. Capture checks
+validate PNG dimensions and coordinate metadata, compare a target crop before and
+after a magenta scratch window covers it, and confirm capture preserves focus.
+It also checks minimized capture refusal/restoration, wrong-window binding,
+foreground loss before a click, and destroyed window references. Profiles and JSONL
 reports remain in `target/browser-eval/`. The fixture records pointer/click
 timestamps, coordinates, targets, `isTrusted` and counter changes. Tests cover
 successful and delayed results, overlays, disabled/moving/replaced/removed
@@ -196,18 +271,29 @@ targets, navigation, hover changes and a missing result without retry. Lifecycle
 checks cancel an action during movement over both transports and delete an HTTP
 session during movement, checking that no pressure occurs and subsequent input stops.
 
-Local validation on this checkout used Windows 11 (build 26200), Chrome
+The earlier browser-only delivery was validated on Windows 11 (build 26200), Chrome
 155.0.8059.85, a 2560x1440 primary display, browser DPR 1.25 and two connected
 monitors. The release executable passed 35 desktop scenarios: 17 over stdio and
 18 over HTTP, including repeated clicks, field-content exclusion, cancellation
 and session deletion. These are scripted trials, not model-driven or human-input
 comparisons.
 
-The installed Edge was intercepted by MSEdgeRedirect before creating a profile or
-CDP endpoint, so Edge desktop behavior remains unverified here. No system
-configuration was changed to bypass that interception. Physical hotkey activation,
-125% page zoom, other Windows display scales, native overlays/focus loss,
-secondary-display refusal and cancellation after pressure still need manual
+The current release executable passed 47 Chrome scenarios: 23 over stdio and 24
+over HTTP, with fresh disposable profiles per transport. These include all six new
+window/capture scenarios per transport and the required click `window_id`. PNG
+dimensions, crop mapping, covered-target pixels, and unchanged capture focus were
+checked by the runner; a saved full fixture screenshot was inspected visually.
+See the [current validation evidence](development.md#windows-desktop-delivery-2026-10-25)
+for the exact command, report locations, desktop-only startup checks, and remaining
+manual acceptance work.
+
+In the earlier browser-only evaluation, installed Edge was intercepted by
+MSEdgeRedirect before creating a profile or CDP endpoint. The current Edge attempt
+also failed to reach a disposable debugging endpoint within the runner deadline,
+but its cause was not established. Edge desktop behavior remains unverified; no
+system configuration was changed to bypass the failure. Physical hotkey activation,
+125% page zoom, other Windows display scales, focus loss during pressure,
+forced activation denial, protected capture, secondary-display refusal, and cancellation after pressure still need manual
 desktop checks. Coordinate refusal and shutdown paths have deterministic unit
 tests. macOS and Linux builds were not run locally; their existing CI jobs remain.
 
@@ -219,5 +305,5 @@ classifying users. [SendInput](https://learn.microsoft.com/en-us/windows/win32/a
 [native event flags](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct),
 [DOM isTrusted](https://dom.spec.whatwg.org/#dom-event-istrusted)
 
-Human samples, native hook capture, trajectory distributions and false-positive
-analysis remain for the next delivery. The current motion planner is unchanged.
+Human samples, native input-hook capture, trajectory distributions and false-positive
+analysis remain unimplemented. The current motion planner is unchanged.

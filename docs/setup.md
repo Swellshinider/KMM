@@ -106,6 +106,35 @@ These checks used temporary settings and did not register the server in your
 normal client configuration. Model-driven mouse actions have not been tested in
 either client.
 
+### Optional Windows desktop tools
+
+Add `--desktop` to the executable arguments to enable window discovery, activation,
+and screenshots without starting a browser:
+
+```powershell
+.\target\release\kernel-mouse-move.exe --desktop
+.\target\release\kernel-mouse-move.exe --http --desktop
+```
+
+`--browser-cdp-port PORT` also enables desktop tools alongside browser observation
+and verified clicks. Both modes register Ctrl+Alt+F9; registration failure stops
+startup. The hotkey disables further input until restart. Capture requires Windows
+10 version 1903+ and Windows Graphics Capture support; unavailable capture does not
+disable window discovery or mouse tools. See the [window and browser guide](browser.md#desktop-window-tools)
+for explicit window IDs, capture limits, and the recommended workflow.
+
+Only one process can register Ctrl+Alt+F9. If multiple Codex clients launch desktop
+stdio instances, another instance fails with `Hot key is already registered`
+(`os error 1409`). Stop the duplicate KMM instance, start one shared server with
+`--http --desktop`, and point each client at it:
+
+```powershell
+codex mcp add kernel-mouse-move --url http://127.0.0.1:3789/mcp
+```
+
+Restart the MCP connection after changing its configuration. The HTTP server must
+remain running; this does not install a service or automatic startup task.
+
 ## Streamable HTTP (local)
 
 Some desktop clients, such as Cindy, can only register an MCP server by URL. For
@@ -150,7 +179,8 @@ sends an `Origin` header (see below) the server refuses it.
 ### Security
 
 The endpoint has no authentication. Anything that can connect to it controls your
-mouse, so use it only with trusted local clients on a machine you control.
+mouse and can use any desktop/browser tools you enabled, including window images.
+Use it only with trusted local clients on a machine you control.
 
 - **Loopback only.** It binds `127.0.0.1` and there is no option to bind other
   interfaces, so it is not reachable from the LAN.
