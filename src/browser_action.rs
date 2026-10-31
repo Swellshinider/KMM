@@ -251,7 +251,7 @@ impl BrowserService {
     ) -> Result<(), String> {
         let preflight = Instant::now();
         let cursor = tx.execute(Operation::Position).await?;
-        crate::motion::validate_position((cursor.x, cursor.y), (cursor.width, cursor.height))?;
+        crate::motion::validate_position((cursor.x, cursor.y), cursor.desktop)?;
         let mut action = browser
             .prepare(
                 &params.tab_id,

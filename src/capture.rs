@@ -266,7 +266,7 @@ fn output_size(region: Region) -> (u32, u32) {
 
 fn unchanged(before: &WindowInfo, after: &WindowInfo) -> Result<(), String> {
     if after.minimized
-        || !after.primary_supported
+        || !after.single_monitor
         || before.bounds != after.bounds
         || before.monitor != after.monitor
         || before.dpi != after.dpi
@@ -288,8 +288,8 @@ fn capture(
     let _apartment = Apartment::new()?;
     target.verify()?;
     let before = target.snapshot()?;
-    if before.minimized || !before.primary_supported {
-        return Err("Capture requires a non-minimized window wholly on the primary display".into());
+    if before.minimized || !before.single_monitor {
+        return Err("Capture requires a non-minimized window wholly on one display".into());
     }
     let region = validate_region(before.bounds.width, before.bounds.height, region)?;
     let (width, height) = output_size(region);

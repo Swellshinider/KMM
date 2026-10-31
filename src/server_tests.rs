@@ -158,7 +158,9 @@ async fn mcp_discovers_tools_and_executes_against_fake_input() {
             .unwrap();
         assert_eq!(
             result.structured_content,
-            Some(json!({"x":100,"y":100,"width":1000,"height":800}))
+            Some(
+                json!({"x":100,"y":100,"width":1000,"height":800,"desktop":{"x":0,"y":0,"width":1000,"height":800}})
+            )
         );
         let wire = rmcp::serde_json::to_value(&result).unwrap();
         assert_eq!(wire["content"][0]["type"], "text");
@@ -174,7 +176,9 @@ async fn mcp_discovers_tools_and_executes_against_fake_input() {
             .unwrap();
         assert_eq!(
             result.structured_content,
-            Some(json!({"x":500,"y":400,"width":1000,"height":800}))
+            Some(
+                json!({"x":500,"y":400,"width":1000,"height":800,"desktop":{"x":0,"y":0,"width":1000,"height":800}})
+            )
         );
         for arguments in [
             json!({}),

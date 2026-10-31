@@ -58,14 +58,15 @@ fn child_destruction_does_not_invalidate_a_root_reference() {
 }
 
 #[test]
-fn primary_bounds_refuse_secondary_spanning_and_overflowing_windows() {
+fn bounds_must_lie_wholly_inside_one_monitor_at_any_origin() {
     let valid = DesktopBounds {
         x: 10,
         y: 20,
         width: 100,
         height: 80,
     };
-    assert!(within_primary(valid, 1920, 1080));
+    let primary = Rect::at_origin(1920, 1080);
+    assert!(within(valid, primary));
     for bounds in [
         DesktopBounds { x: -1, ..valid },
         DesktopBounds { y: -1, ..valid },
@@ -78,9 +79,55 @@ fn primary_bounds_refuse_secondary_spanning_and_overflowing_windows() {
             ..valid
         },
     ] {
-        assert!(!within_primary(bounds, 1920, 1080));
+        assert!(!within(bounds, primary));
     }
-    assert!(!within_primary(valid, 0, 1080));
+    assert!(!within(valid, Rect::at_origin(0, 1080)));
+
+    // Secondary monitors on every side of a 1920x1080 primary, with mixed sizes.
+    for monitor in [
+        Rect {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        Rect {
+            x: 1920,
+            y: -200,
+            width: 1280,
+            height: 1024,
+        },
+        Rect {
+            x: 0,
+            y: -1080,
+            width: 1920,
+            height: 1080,
+        },
+        Rect {
+            x: -500,
+            y: 1080,
+            width: 1920,
+            height: 1080,
+        },
+    ] {
+        let inside = DesktopBounds {
+            x: monitor.x + 10,
+            y: monitor.y + 10,
+            width: 100,
+            height: 80,
+        };
+        assert!(within(inside, monitor), "{monitor:?}");
+        let spanning = DesktopBounds {
+            x: monitor.x - 50,
+            ..inside
+        };
+        assert!(!within(spanning, monitor), "{monitor:?}");
+        let overflowing = DesktopBounds {
+            width: monitor.width as u32 + 1,
+            ..inside
+        };
+        assert!(!within(overflowing, monitor), "{monitor:?}");
+    }
 }
 
 #[test]
@@ -134,4 +181,39 @@ fn moving_to_primary_preserves_native_frame_insets_and_rejects_oversize() {
         move_to_primary(&target, || true).unwrap_err(),
         "Window movement cancelled"
     );
+}
+
+#[test]
+fn monitor_listing_matches_the_windows_virtual_screen() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // A dedicated thread keeps the per-monitor DPI context away from other tests.
+    let (list, metrics) = std::thread::spawn(|| {
+        crate::input::use_physical_pixels().unwrap();
+        // SAFETY: plain metric queries.
+        let metrics = unsafe {
+            Rect {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        };
+        (monitors().unwrap(), metrics)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(list.virtual_desktop, metrics);
+    assert_eq!(list.monitors.iter().filter(|m| m.primary).count(), 1);
+    assert!(list.monitors[0].primary, "primary monitor is listed first");
+    for monitor in &list.monitors {
+        assert!(monitor.dpi >= 96 && (monitor.scale - f64::from(monitor.dpi) / 96.0).abs() < 1e-9);
+        assert!(monitor.bounds.width > 0 && monitor.work_area.width <= monitor.bounds.width);
+        assert!(
+            list.virtual_desktop
+                .contains((monitor.bounds.x, monitor.bounds.y))
+        );
+    }
 }

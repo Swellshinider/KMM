@@ -6,18 +6,21 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
+
+use crate::motion::Rect;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT},
-    Graphics::Gdi::ClientToScreen,
+    Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    },
     UI::{
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F9,
         },
         WindowsAndMessaging::{
             EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect,
-            GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsChild,
-            IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, SM_CXSCREEN, SM_CYSCREEN,
-            WM_HOTKEY, WindowFromPoint,
+            GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsChild, IsWindow,
+            IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY, WindowFromPoint,
         },
     },
 };
@@ -31,8 +34,8 @@ pub(crate) struct ContentGeometry {
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    pub primary_width: i32,
-    pub primary_height: i32,
+    /// Monitor containing the content area; any move or resolution change invalidates calibration.
+    pub monitor: Rect,
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -125,8 +128,7 @@ impl ContentGeometry {
             y: 0,
             width: 0,
             height: 0,
-            primary_width: 0,
-            primary_height: 0,
+            monitor: Rect::at_origin(0, 0),
         };
         geometry.refresh()?;
         geometry.check_bounds()?;
@@ -146,23 +148,38 @@ impl ContentGeometry {
         self.y = origin.y;
         self.width = rect.right - rect.left;
         self.height = rect.bottom - rect.top;
-        // SAFETY: these documented indexes query primary-display physical dimensions in this DPI context.
-        self.primary_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        self.primary_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the monitor handle comes from the content window and `info` has its documented size.
+        let monitor = unsafe { MonitorFromWindow(self.content as HWND, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return Err("Cannot read the browser content monitor".into());
+        }
+        self.monitor = Rect {
+            x: info.rcMonitor.left,
+            y: info.rcMonitor.top,
+            width: info.rcMonitor.right - info.rcMonitor.left,
+            height: info.rcMonitor.bottom - info.rcMonitor.top,
+        };
         Ok(())
     }
 
     fn check_bounds(&self) -> Result<(), String> {
+        let monitor = self.monitor;
         if self.width <= 0
             || self.height <= 0
-            || self.primary_width <= 0
-            || self.primary_height <= 0
-            || self.x < 0
-            || self.y < 0
-            || i64::from(self.x) + i64::from(self.width) > i64::from(self.primary_width)
-            || i64::from(self.y) + i64::from(self.height) > i64::from(self.primary_height)
+            || monitor.width <= 0
+            || monitor.height <= 0
+            || i64::from(self.x) < i64::from(monitor.x)
+            || i64::from(self.y) < i64::from(monitor.y)
+            || i64::from(self.x) + i64::from(self.width)
+                > i64::from(monitor.x) + i64::from(monitor.width)
+            || i64::from(self.y) + i64::from(self.height)
+                > i64::from(monitor.y) + i64::from(monitor.height)
         {
-            return Err("Browser content must lie wholly on the primary display".into());
+            return Err("Browser content must lie wholly on one display".into());
         }
         Ok(())
     }

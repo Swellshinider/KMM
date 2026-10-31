@@ -226,7 +226,7 @@ async fn official_client_discovers_tools_and_drives_fake_input() {
             .unwrap();
         assert_eq!(
             result.structured_content,
-            Some(json!({"x":100,"y":100,"width":1000,"height":800}))
+            Some(json!({"x":100,"y":100,"width":1000,"height":800,"desktop":{"x":0,"y":0,"width":1000,"height":800}}))
         );
         assert_eq!(
             rmcp::serde_json::from_str::<Value>(&text(&result)).ok(),
@@ -241,7 +241,7 @@ async fn official_client_discovers_tools_and_drives_fake_input() {
             .unwrap();
         assert_eq!(
             result.structured_content,
-            Some(json!({"x":500,"y":400,"width":1000,"height":800}))
+            Some(json!({"x":500,"y":400,"width":1000,"height":800,"desktop":{"x":0,"y":0,"width":1000,"height":800}}))
         );
         for (name, arguments) in [
             ("click_mouse", json!({"button":"right"})),

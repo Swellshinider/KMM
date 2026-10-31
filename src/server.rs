@@ -26,7 +26,7 @@ use crate::browser_action::{
 #[cfg(windows)]
 use crate::{
     capture::{CaptureMetadata, CaptureService, Region},
-    desktop::{DesktopService, WindowInfo, WindowList},
+    desktop::{DesktopService, MonitorList, WindowInfo, WindowList},
 };
 
 #[cfg(windows)]
@@ -71,9 +71,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for DisconnectReader<R> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MoveParams {
-    #[schemars(range(min = 0))]
+    /// Desktop x in physical pixels; negative when a monitor lies left of the primary.
     pub x: i32,
-    #[schemars(range(min = 0))]
+    /// Desktop y in physical pixels; negative when a monitor lies above the primary.
     pub y: i32,
     /// Movement duration in milliseconds; omitted means a distance-based duration.
     #[schemars(range(min = 100, max = 5000))]
@@ -173,7 +173,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Read cursor coordinates and primary-display width/height in native pixel units.",
+        description = "Read cursor coordinates in native pixel units, the primary display's width/height, and `desktop`, the rectangle of all monitors. Coordinates are negative on monitors left of or above the primary.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_mouse_position(
@@ -184,7 +184,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Move smoothly along a curved path to absolute primary-display coordinates. Duration is 100–5000 ms when specified; default is distance-based.",
+        description = "Move smoothly along a curved path to absolute desktop coordinates on any monitor (see `desktop` from get_mouse_position; points in gaps between monitors are rejected). Duration is 100–5000 ms when specified; default is distance-based.",
         annotations(destructive_hint = true, open_world_hint = true)
     )]
     async fn move_mouse(
@@ -205,7 +205,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Click once at the current primary-display position. Button defaults to left. This may activate or modify the application under the cursor.",
+        description = "Click once at the current cursor position. Button defaults to left. This may activate or modify the application under the cursor.",
         annotations(destructive_hint = true, open_world_hint = true)
     )]
     async fn click_mouse(
@@ -223,7 +223,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Scroll at the current primary-display position by -100 to 100 wheel steps. Positive means down/right; negative means up/left. Axis defaults to vertical.",
+        description = "Scroll at the current cursor position by -100 to 100 wheel steps. Positive means down/right; negative means up/left. Axis defaults to vertical.",
         annotations(destructive_hint = true, open_world_hint = true)
     )]
     async fn scroll_mouse(
@@ -292,6 +292,20 @@ impl MouseServer {
     }
 
     #[tool(
+        description = "List monitors with bounds, work area, primary flag, DPI and scale, plus the virtual desktop rectangle. Monitor names match the `monitor` field of list_windows. Use to place windows and plan cross-monitor movement.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_monitors(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<MonitorList>, String> {
+        let desktop = self.desktop.as_ref().ok_or("Desktop tools are disabled")?;
+        self.desktop_request(context, desktop.monitors())
+            .await
+            .map(Json)
+    }
+
+    #[tool(
         description = "Restore and attempt to activate an explicitly referenced window. Success requires that exact window to become foreground. Windows may refuse activation; never assume focus from a request alone.",
         annotations(destructive_hint = true, open_world_hint = true)
     )]
@@ -315,7 +329,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Capture a referenced primary-monitor window, including covered content, without changing focus. Optional region is in physical pixels relative to the window. Returns PNG plus timing and coordinate mapping; an image is not proof of focus or click safety. Minimized or unavailable targets fail.",
+        description = "Capture a referenced window that lies wholly on one monitor (single_monitor), including covered content, without changing focus. Optional region is in physical pixels relative to the window. Returns PNG plus timing and coordinate mapping; an image is not proof of focus or click safety. Minimized or unavailable targets fail.",
         output_schema = rmcp::handler::server::tool::schema_for_output::<CaptureMetadata>(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -347,7 +361,7 @@ impl MouseServer {
     }
 
     #[tool(
-        description = "Restore and move an explicitly referenced window wholly onto the primary display, without clicking or resizing it. Use when primary_supported is false. Returns verified current bounds; a DPI transition or timeout requires inspecting them again.",
+        description = "Restore and move an explicitly referenced window wholly onto the primary display, without clicking or resizing it. Use when single_monitor is false because the window spans monitors. Returns verified current bounds; a DPI transition or timeout requires inspecting them again.",
         annotations(destructive_hint = true, open_world_hint = true)
     )]
     async fn move_window_to_primary(
@@ -431,7 +445,7 @@ impl ServerHandler for MouseServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            .with_instructions("Local mouse control on the primary display. Read position to discover bounds. Mouse operations are serialized. OS input may affect the focused application; completion does not prove that application acted on it. When desktop tools are available, discover and activate the intended window before browser actions, pass its window_id explicitly, and treat screenshots as past observations rather than proof of focus.")
+            .with_instructions("Local mouse control across all monitors. Read position to discover the desktop rectangle, whose origin may be negative. Mouse operations are serialized. OS input may affect the focused application; completion does not prove that application acted on it. When desktop tools are available, discover and activate the intended window before browser actions, pass its window_id explicitly, and treat screenshots as past observations rather than proof of focus.")
     }
 }
 

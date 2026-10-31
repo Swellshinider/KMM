@@ -19,8 +19,9 @@ verifies a click. See [browser behavior](../browser.md) for the exact contract.
 ## Accepted constraints
 
 - Keep the existing tools, transports, shared worker, cancellation, and emergency stop.
-- Initial desktop scope is Windows with dedicated Chrome/Edge profiles. A second
-  monitor may stay connected, but current input is restricted to the primary.
+- Initial desktop scope is Windows with dedicated Chrome/Edge profiles. Input,
+  capture, and browser clicks work on any single monitor; windows spanning monitors
+  are refused.
 - Do not guess focus or coordinates. Distinguish dispatch, receipt, and result;
   do not automatically repeat uncertain actions.
 - Use screenshots selectively when structured observations are insufficient.
@@ -75,7 +76,7 @@ neither case may send a click to the wrong window.
 
 `capture_window` uses Windows Graphics Capture on Windows 10 version 1903+ to
 capture covered windows without changing focus. Regions use physical pixels
-relative to the captured window. Capture requires primary-monitor bounds, rejects
+relative to the captured window. Capture requires a window wholly on one monitor, rejects
 minimized/changing targets, and runs separately from input. Defaults are PNG,
 64 MiB source buffers, 1600-pixel longest output edge, 2 MiB encoded output, and a
 two-second request deadline. Metadata defines image-to-desktop mapping. Protected
@@ -88,16 +89,28 @@ structured observations without mandatory screenshots.
 
 ## Pending deliveries
 
-Multiple-monitor input/capture and additional browser actions remain backlog
-items. Their detailed APIs are not settled by the current window delivery.
+Additional browser actions remain backlog items. Their detailed APIs are not
+settled by the current window delivery.
 
 ### 4. Support two or more monitors
 
-- [ ] Discover monitor bounds, work areas, primary identity, and per-monitor DPI.
-- [ ] Support virtual-desktop coordinates, including negative origins and mixed
+- [x] Discover monitor bounds, work areas, primary identity, and per-monitor DPI
+  (`list_monitors`).
+- [x] Support virtual-desktop coordinates, including negative origins and mixed
   scaling; distinguish image, CSS, and physical coordinates explicitly.
-- [ ] Invalidate/recompute mappings after moving a window or changing display
-  topology, scale, or resolution; define behavior for windows spanning monitors.
+- [x] Invalidate/recompute mappings after moving a window or changing display
+  topology, scale, or resolution; windows spanning monitors are refused.
+
+Implemented behavior: `move_mouse` accepts any on-monitor virtual-desktop point;
+`get_mouse_position` adds the `desktop` rectangle; `list_windows` reports
+`single_monitor`/`on_primary`; capture and `click_element` require a window wholly on
+one monitor; browser calibration is keyed on the content geometry and its monitor
+rectangle. Automated tests cover negative origins, gaps, and spanning windows with
+simulated layouts. The acceptance below was run once on real hardware with a 125%
+primary and a 100% portrait secondary on its left (see
+[development validation](../development.md#multi-monitor-delivery-2026-10-30));
+secondaries on other sides, three or more monitors, and runtime layout changes are
+untested.
 
 Acceptance: test a secondary monitor on each side of the primary, mixed DPI, a
 cursor starting on the secondary, and a window moved between displays. Never reuse
@@ -122,17 +135,17 @@ Start with another application focused. Discover the dedicated Chrome window,
 activate and verify it, capture its window when needed, observe the target, click,
 and confirm the fixture's expected change. Repeat over stdio and HTTP. Include
 minimized/stale windows and denied focus as negative cases. Keep the current
-primary-monitor constraint until priority 4 is implemented and validated.
+the remaining multi-monitor layouts (other sides, three or more monitors, runtime changes) as manual work.
 
 ## Remaining design questions and validation
 
-Monitor-spanning behavior and field-input semantics remain to be designed when
-the corresponding backlog work is implemented. Current capture refuses windows
-outside the primary monitor; IDs expire on window destruction/identity change.
+Field-input semantics remain to be designed when the corresponding backlog work
+is implemented. Capture refuses windows that span monitors; IDs expire on window
+destruction/identity change.
 
 Complete real desktop checks for Edge, focus/overlay behavior, hotkey activation,
 page zoom, mixed display scales, and cancellation after pressure as applicable.
 Existing scripted trials and their limits are documented in
 [browser evaluation](../browser.md#measurement-and-evaluation) and
 [development validation](../development.md#validation). Later retests that stop at
-focus or primary-display refusal do not establish a successful real click.
+focus or display refusal do not establish a successful real click.

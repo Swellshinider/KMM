@@ -1,5 +1,43 @@
 use std::time::Duration;
 
+use schemars::JsonSchema;
+use serde::Serialize;
+
+/// Axis-aligned area in physical desktop pixels; the origin may be negative on multi-monitor setups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub(crate) struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    pub(crate) fn at_origin(width: i32, height: i32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub(crate) fn contains(&self, (x, y): (i32, i32)) -> bool {
+        let inside = |p: i32, origin: i32, size: i32| {
+            i64::from(p) >= i64::from(origin) && i64::from(p) < i64::from(origin) + i64::from(size)
+        };
+        inside(x, self.x, self.width) && inside(y, self.y, self.height)
+    }
+
+    /// Last addressable pixel on each axis.
+    fn max(&self) -> (f64, f64) {
+        (
+            f64::from(self.x) + f64::from(self.width) - 1.0,
+            f64::from(self.y) + f64::from(self.height) - 1.0,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MotionStep {
     pub at: Duration,
@@ -7,12 +45,12 @@ pub(crate) struct MotionStep {
     pub y: i32,
 }
 
-pub(crate) fn validate_position(position: (i32, i32), display: (i32, i32)) -> Result<(), String> {
-    if display.0 <= 0 || display.1 <= 0 {
+pub(crate) fn validate_position(position: (i32, i32), desktop: Rect) -> Result<(), String> {
+    if desktop.width <= 0 || desktop.height <= 0 {
         return Err("Display dimensions must be positive".into());
     }
-    if position.0 < 0 || position.1 < 0 || position.0 >= display.0 || position.1 >= display.1 {
-        return Err("Position must be within the primary display".into());
+    if !desktop.contains(position) {
+        return Err("Position must be within the desktop".into());
     }
     Ok(())
 }
@@ -20,11 +58,11 @@ pub(crate) fn validate_position(position: (i32, i32), display: (i32, i32)) -> Re
 pub(crate) fn plan_motion(
     start: (i32, i32),
     target: (i32, i32),
-    display: (i32, i32),
+    desktop: Rect,
     duration_ms: Option<u64>,
 ) -> Result<Vec<MotionStep>, String> {
-    validate_position(start, display)?;
-    validate_position(target, display)?;
+    validate_position(start, desktop)?;
+    validate_position(target, desktop)?;
     if duration_ms.is_some_and(|ms| !(100..=5_000).contains(&ms)) {
         return Err("Duration must be between 100 and 5000 milliseconds".into());
     }
@@ -37,15 +75,16 @@ pub(crate) fn plan_motion(
     let (dx, dy) = (tx - sx, ty - sy);
     let distance = dx.hypot(dy);
     let ms = duration_ms.unwrap_or_else(|| (250.0 + distance).round().clamp(250.0, 1500.0) as u64);
-    let (max_x, max_y) = (f64::from(display.0 - 1), f64::from(display.1 - 1));
+    let (max_x, max_y) = desktop.max();
+    let (min_x, min_y) = (f64::from(desktop.x), f64::from(desktop.y));
     let (nx, ny) = (-dy / distance, dx / distance);
     // Bend toward the display center to preserve curvature near its edges.
-    let toward_center = nx * (max_x - sx - tx) + ny * (max_y - sy - ty);
+    let toward_center = nx * (min_x + max_x - sx - tx) + ny * (min_y + max_y - sy - ty);
     let bend = (distance * 0.15).min(80.0) * if toward_center < 0.0 { -1.0 } else { 1.0 };
     let control = |fraction: f64| {
         (
-            (sx + dx * fraction + nx * bend).clamp(0.0, max_x),
-            (sy + dy * fraction + ny * bend).clamp(0.0, max_y),
+            (sx + dx * fraction + nx * bend).clamp(min_x, max_x),
+            (sy + dy * fraction + ny * bend).clamp(min_y, max_y),
         )
     };
     let (c1x, c1y) = control(1.0 / 3.0);
@@ -57,10 +96,10 @@ pub(crate) fn plan_motion(
         // Quintic easing gives zero velocity and acceleration at both endpoints.
         let u = t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
         let v = 1.0 - u;
-        let coordinate = |a: f64, b: f64, c: f64, d: f64, max: f64| {
+        let coordinate = |a: f64, b: f64, c: f64, d: f64, min: f64, max: f64| {
             (v * v * v * a + 3.0 * v * v * u * b + 3.0 * v * u * u * c + u * u * u * d)
                 .round()
-                .clamp(0.0, max) as i32
+                .clamp(min, max) as i32
         };
         let (x, y) = if index == 0 {
             start
@@ -68,8 +107,8 @@ pub(crate) fn plan_motion(
             target
         } else {
             (
-                coordinate(sx, c1x, c2x, tx, max_x),
-                coordinate(sy, c1y, c2y, ty, max_y),
+                coordinate(sx, c1x, c2x, tx, min_x, max_x),
+                coordinate(sy, c1y, c2y, ty, min_y, max_y),
             )
         };
         steps.push(MotionStep {
@@ -84,6 +123,55 @@ pub(crate) fn plan_motion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Tuple adapters: most tests describe a display anchored at the origin.
+    fn plan_motion(
+        start: (i32, i32),
+        target: (i32, i32),
+        display: (i32, i32),
+        duration_ms: Option<u64>,
+    ) -> Result<Vec<MotionStep>, String> {
+        super::plan_motion(
+            start,
+            target,
+            Rect::at_origin(display.0, display.1),
+            duration_ms,
+        )
+    }
+
+    fn validate_position(position: (i32, i32), display: (i32, i32)) -> Result<(), String> {
+        super::validate_position(position, Rect::at_origin(display.0, display.1))
+    }
+
+    #[test]
+    fn negative_origin_desktops_accept_and_bound_paths() {
+        // Secondary monitor left of and above the primary: x in -1920..2560, y in -300..1140.
+        let desktop = Rect {
+            x: -1920,
+            y: -300,
+            width: 4480,
+            height: 1440,
+        };
+        for (start, target) in [
+            ((-1920, -300), (2559, 1139)),
+            ((2559, 1139), (-1920, -300)),
+            ((-1000, 500), (1000, 500)),
+            ((-5, -5), (5, 5)),
+        ] {
+            let steps = super::plan_motion(start, target, desktop, Some(500)).unwrap();
+            assert_eq!(steps.first().map(|s| (s.x, s.y)), Some(start));
+            assert_eq!(steps.last().map(|s| (s.x, s.y)), Some(target));
+            assert!(
+                steps
+                    .iter()
+                    .all(|s| super::validate_position((s.x, s.y), desktop).is_ok())
+            );
+        }
+        for outside in [(-1921, 0), (0, -301), (2560, 0), (0, 1140)] {
+            assert!(super::validate_position(outside, desktop).is_err());
+            assert!(super::plan_motion((0, 0), outside, desktop, None).is_err());
+        }
+    }
 
     fn assert_path(start: (i32, i32), target: (i32, i32), display: (i32, i32)) -> Vec<MotionStep> {
         let steps = plan_motion(start, target, display, Some(1000)).unwrap();

@@ -19,7 +19,9 @@ const help = `Opt-in KMM browser evaluation (Windows, Node 24+, desktop required
   node tests/browser_eval.mjs --browser edge --transport http --binary target/release/kernel-mouse-move.exe
   node tests/browser_eval.mjs --self-test
 
-Opens a disposable browser and scratch window on the primary monitor.
+Opens a disposable browser and scratch window on the primary monitor, or at
+--window-position X,Y (desktop pixels, may be negative) to test another monitor;
+add --window-size W,H (default 1100,800) if the window must fit a smaller one.
 Discovers and activates its own windows; no prepared focus is required.
 Ctrl+Alt+F9 stops KMM input. No personal browser profile is opened.
 Profiles and JSONL reports remain under target/browser-eval/.
@@ -28,16 +30,18 @@ Each transport gets a fresh browser profile, scratch window, and report.
 `;
 
 function options(args) {
-  const parsed = { browser: 'chrome', transport: 'both', binary: join(root, 'target/debug/kernel-mouse-move.exe') };
+  const parsed = { browser: 'chrome', transport: 'both', binary: join(root, 'target/debug/kernel-mouse-move.exe'), 'window-position': '40,40', 'window-size': '1100,800' };
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--self-test') return { selfTest: true };
-    if (!['--browser', '--transport', '--binary'].includes(arg) || !args[index + 1]) throw new Error(`Invalid argument: ${arg}`);
+    if (!['--browser', '--transport', '--binary', '--window-position', '--window-size'].includes(arg) || !args[index + 1]) throw new Error(`Invalid argument: ${arg}`);
     parsed[arg.slice(2)] = args[++index];
   }
   assert(['chrome', 'edge'].includes(parsed.browser), '--browser must be chrome or edge');
   assert(['stdio', 'http', 'both'].includes(parsed.transport), '--transport must be stdio, http, or both');
+  assert(/^-?\d+,-?\d+$/.test(parsed['window-position']), '--window-position must be X,Y integers');
+  assert(/^\d+,\d+$/.test(parsed['window-size']), '--window-size must be W,H integers');
   parsed.binary = resolve(root, parsed.binary);
   return parsed;
 }
@@ -491,7 +495,7 @@ async function runSuite(mcp, fixture, transport, report, desktop) {
     const listed = await mcp.tool('list_windows');
     selected = ownedWindow(listed, desktop.browserPid);
     scratch = ownedWindow(listed, desktop.scratch.pid);
-    assert(selected.primary_supported, 'Owned browser must lie wholly on the primary display');
+    assert(selected.single_monitor, 'Owned browser must lie wholly on one display; check --window-position');
     assert.equal((await mcp.tool('activate_window', { window_id: scratch.window_id })).foreground, true);
     assert.equal(ownedWindow(await mcp.tool('list_windows'), desktop.scratch.pid).foreground, true);
     const activated = await mcp.tool('activate_window', { window_id: selected.window_id });
@@ -754,7 +758,7 @@ async function run(config) {
     console.log(`Opening disposable ${config.browser} and scratch windows; Ctrl+Alt+F9 stops KMM input.`);
     browser = startProcess(executable, [
       `--user-data-dir=${profile}`, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-      '--no-first-run', '--no-default-browser-check', '--new-window', '--window-position=40,40', '--window-size=1100,800', url,
+      '--no-first-run', '--no-default-browser-check', '--new-window', `--window-position=${config['window-position']}`, `--window-size=${config['window-size']}`, url,
     ], { windowsHide: false, stdio: 'ignore' });
     const portFile = await until(async () => {
       if (browser.startError) throw browser.startError;
@@ -813,6 +817,8 @@ async function selfTest() {
   assert.equal(options([]).transport, 'both');
   assert.equal(options(['--browser', 'edge', '--transport', 'http']).browser, 'edge');
   assert.throws(() => options(['--transport', 'remote']));
+  assert.equal(options(['--window-position', '-1900,20'])['window-position'], '-1900,20');
+  assert.throws(() => options(['--window-position', '10']));
   assert.throws(() => options(['--browser']));
   const reply = { jsonrpc: '2.0', id: 7, result: { value: true } };
   assert.deepEqual(decodeHttp(JSON.stringify(reply), 'application/json', 7), reply);

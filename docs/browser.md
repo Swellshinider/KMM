@@ -7,9 +7,9 @@ The optional browser mode observes Chrome/Edge over the Chrome DevTools Protocol
 CDP input, DOM `click()`, or a browser library's synthetic click helper.
 
 The browser path supports Windows, one dedicated browser window and the main
-document. A second monitor can stay connected; the cursor and the complete browser
-content area must be on the primary display. KMM refuses secondary-display input
-and does not move the cursor back automatically. Iframes, pinch zoom, device
+document. The browser's complete content area must lie on a single monitor, which
+may be any connected monitor; KMM refuses windows spanning two monitors because Chrome
+has one device pixel ratio per window. Iframes, pinch zoom, device
 emulation, keyboard entry, and browser navigation tools remain outside this delivery.
 
 ## Desktop window tools
@@ -23,10 +23,14 @@ both desktop and browser tools. Neither option changes the default four mouse
 tools. Desktop tools are Windows-only and work over stdio or loopback HTTP.
 
 1. Call `list_windows({})`. It returns `windows` with opaque `window_id`, title,
-   executable basename, PID, physical `bounds`, monitor, DPI, `minimized`,
-   `foreground`, and `primary_supported` metadata. Minimized windows are included;
-   hidden, tool, and DWM-cloaked windows are excluded. Windows on other monitors
-   may be listed, but are unsupported for capture and input.
+   executable basename, PID, physical `bounds`, `monitor` (device name), DPI,
+   `minimized`, `foreground`, `single_monitor`, and `on_primary` metadata.
+   `single_monitor` is true when the window is not minimized and lies wholly on its
+   monitor; capture and browser clicks require it. Minimized windows are included;
+   hidden, tool, and DWM-cloaked windows are excluded. Call `list_monitors({})` for
+   each monitor's `bounds`, `work_area`, `primary`, `dpi`, and `scale`, plus the
+   `virtual_desktop` rectangle. Bounds use virtual-desktop pixels, so monitors left
+   of or above the primary have negative coordinates.
 2. Choose the intended window and call `activate_window({"window_id":"..."})`.
    KMM restores a minimized target when permitted, attempts supported Windows
    activation, and verifies the exact foreground window within two seconds.
@@ -41,14 +45,15 @@ window is destroyed, becomes ineligible, or its native/process identity changes;
 used to choose a replacement. A stale ID must be replaced through a new listing.
 Each action receives its target explicitly; there is no remembered session selection.
 
-If the selected window is on another display, call
+If the selected window spans two monitors (`single_monitor` is false), or you
+want it on the primary display, call
 `move_window_to_primary({"window_id":"..."})` before capture or mouse input.
 It restores minimized/maximized windows and requests a move to the primary display
 without clicking or requesting a resize. The operation shares the input worker,
 cancellation, and a two-second deadline including queue time. Windows may adjust
 dimensions during a DPI transition; read the returned bounds or list again before
 mapping points. Oversized windows are refused rather than resized automatically.
-This relocates a window; input and capture on secondary monitors remain unsupported.
+This relocates a window; it is not needed for a window already wholly on one monitor.
 
 Capture returns an MCP `image/png` image and matching JSON metadata in structured
 content and text. Metadata includes `window_id`, `captured_at_unix_ms`,
@@ -66,7 +71,7 @@ that every application rendered useful content. No cached image or desktop-pixel
 fallback is returned. Screenshots may contain the target's visible field contents;
 the structured-observation field exclusion does not apply to images.
 
-The full window must lie on the primary monitor. Source buffers are limited to
+The full window must lie on one monitor. Source buffers are limited to
 64 MiB; output is proportionally reduced to a longest edge of 1600 pixels and PNG
 output is limited to 2 MiB. An oversized image requires a smaller region. One
 capture runs at a time on a worker separate from input, with a two-second deadline
@@ -101,7 +106,7 @@ Start-Process -FilePath 'C:\Program Files\Google\Chrome\Application\chrome.exe' 
 
 For Edge, replace the executable with its installation path, commonly
 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`.
-Keep this window entirely on the primary display. Discover its window ID and use
+Keep this window entirely on one display. Discover its window ID and use
 `activate_window` to focus it before observation and clicks. Do not attach a
 personal profile. Chrome requires a non-default user-data directory for remote
 debugging. [Chrome remote-debugging changes](https://developer.chrome.com/blog/remote-debugging-port)
@@ -220,7 +225,7 @@ missing, ambiguous or incompatible geometry is refused rather than guessed.
 [Chromium content HWND implementation](https://chromium.googlesource.com/chromium/src/+/HEAD/content/browser/renderer_host/legacy_render_widget_host_win.cc)
 
 Before movement and pressure, checks cover the browser process, foreground window,
-primary-display bounds, native window at the target, document identity, viewport,
+bounds of the content window's monitor, native window at the target, document identity, viewport,
 element visibility/enabled state, DOM hit testing and stable bounds across two
 animation frames. Hover changes trigger another validation. A remaining race
 exists between the final check and OS input; this delivery cannot make arbitrary
@@ -293,7 +298,7 @@ also failed to reach a disposable debugging endpoint within the runner deadline,
 but its cause was not established. Edge desktop behavior remains unverified; no
 system configuration was changed to bypass the failure. Physical hotkey activation,
 125% page zoom, other Windows display scales, focus loss during pressure,
-forced activation denial, protected capture, secondary-display refusal, and cancellation after pressure still need manual
+forced activation denial, protected capture, secondary monitors on other sides or beyond two monitors (see the multi-monitor acceptance in the specification), and cancellation after pressure still need manual
 desktop checks. Coordinate refusal and shutdown paths have deterministic unit
 tests. macOS and Linux builds were not run locally; their existing CI jobs remain.
 
