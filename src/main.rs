@@ -13,6 +13,8 @@ mod motion;
 #[cfg(windows)]
 mod native;
 mod server;
+#[cfg(windows)]
+mod system_mouse;
 
 #[cfg(test)]
 mod test_support;

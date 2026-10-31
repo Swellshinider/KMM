@@ -19,8 +19,8 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
-            MonitorFromWindow,
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
         },
     },
     System::Threading::{
@@ -28,7 +28,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-        HiDpi::GetDpiForWindow,
+        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
             DispatchMessageW, EVENT_OBJECT_DESTROY, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor,
             GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
@@ -40,6 +40,8 @@ use windows_sys::Win32::{
         },
     },
 };
+
+use crate::motion::Rect;
 
 const STALE: &str = "Window reference is stale or unavailable; list windows again";
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -69,7 +71,29 @@ pub(crate) struct WindowInfo {
     pub dpi: u32,
     pub minimized: bool,
     pub foreground: bool,
-    pub primary_supported: bool,
+    /// Not minimized and wholly inside the one monitor named by `monitor`; required for capture and input.
+    pub single_monitor: bool,
+    /// Whether `monitor` is the primary display.
+    pub on_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub(crate) struct MonitorInfo {
+    /// Device name, identical to `monitor` in window listings.
+    pub monitor: String,
+    pub primary: bool,
+    pub bounds: DesktopBounds,
+    pub work_area: DesktopBounds,
+    pub dpi: u32,
+    /// `dpi / 96`, the Windows display scale.
+    pub scale: f64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct MonitorList {
+    pub monitors: Vec<MonitorInfo>,
+    /// Bounding rectangle of all monitors; mouse coordinates may be negative inside it.
+    pub virtual_desktop: Rect,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -125,22 +149,18 @@ impl WindowTarget {
         }
         let mut title = [0u16; 301];
         // SAFETY: these are read-only queries on borrowed handles and a valid title buffer.
-        let (length, minimized, foreground, dpi, screen_width, screen_height) = unsafe {
+        let (length, minimized, foreground, dpi) = unsafe {
             (
                 GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32),
                 IsIconic(hwnd) != 0,
                 GetForegroundWindow() == hwnd,
                 GetDpiForWindow(hwnd),
-                GetSystemMetrics(SM_CXSCREEN),
-                GetSystemMetrics(SM_CYSCREEN),
             )
         };
         if dpi == 0 {
             return Err(STALE.into());
         }
-        let primary_supported = !minimized
-            && monitor.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0
-            && within_primary(bounds, screen_width, screen_height);
+        let single_monitor = !minimized && within(bounds, rect_of(&monitor.monitorInfo.rcMonitor));
         let result = WindowInfo {
             window_id: self.window_id.clone(),
             title: String::from_utf16_lossy(&title[..length.max(0) as usize]),
@@ -151,22 +171,118 @@ impl WindowTarget {
             dpi,
             minimized,
             foreground,
-            primary_supported,
+            single_monitor,
+            on_primary: monitor.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         };
         self.verify()?;
         Ok(result)
     }
 }
 
-fn within_primary(bounds: DesktopBounds, width: i32, height: i32) -> bool {
-    width > 0
-        && height > 0
-        && bounds.x >= 0
-        && bounds.y >= 0
+fn rect_of(rect: &RECT) -> Rect {
+    Rect {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    }
+}
+
+fn bounds_of(rect: &RECT) -> DesktopBounds {
+    DesktopBounds {
+        x: rect.left,
+        y: rect.top,
+        width: (rect.right - rect.left).max(0) as u32,
+        height: (rect.bottom - rect.top).max(0) as u32,
+    }
+}
+
+/// Whether `bounds` lies wholly inside `monitor`; the origin may be negative.
+fn within(bounds: DesktopBounds, monitor: Rect) -> bool {
+    let end = |origin: i32, size: i64| i64::from(origin) + size;
+    monitor.width > 0
+        && monitor.height > 0
         && bounds.width > 0
         && bounds.height > 0
-        && i64::from(bounds.x) + i64::from(bounds.width) <= i64::from(width)
-        && i64::from(bounds.y) + i64::from(bounds.height) <= i64::from(height)
+        && bounds.x >= monitor.x
+        && bounds.y >= monitor.y
+        && end(bounds.x, bounds.width.into()) <= end(monitor.x, monitor.width.into())
+        && end(bounds.y, bounds.height.into()) <= end(monitor.y, monitor.height.into())
+}
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> i32 {
+    // SAFETY: EnumDisplayMonitors invokes this synchronously with our Vec pointer.
+    unsafe { &mut *(data as *mut Vec<HMONITOR>) }.push(monitor);
+    1
+}
+
+/// The caller must use a per-monitor-DPI-aware thread.
+fn monitors() -> Result<MonitorList, String> {
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback only appends to `handles`, which outlives this synchronous call.
+    if unsafe {
+        EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(collect_monitor),
+            &mut handles as *mut Vec<HMONITOR> as LPARAM,
+        )
+    } == 0
+    {
+        return Err("Cannot enumerate monitors".into());
+    }
+    let mut monitors = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        // SAFETY: valid handle from the enumeration and correctly sized output buffers.
+        let known = unsafe {
+            GetMonitorInfoW(handle, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) != 0
+                && GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0
+        };
+        if !known || dpi_x == 0 {
+            return Err("Monitor configuration changed during discovery; list again".into());
+        }
+        monitors.push(MonitorInfo {
+            monitor: wide_string(&info.szDevice),
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            bounds: bounds_of(&info.monitorInfo.rcMonitor),
+            work_area: bounds_of(&info.monitorInfo.rcWork),
+            dpi: dpi_x,
+            scale: f64::from(dpi_x) / 96.0,
+        });
+    }
+    if monitors.is_empty() {
+        return Err("No monitors found".into());
+    }
+    monitors.sort_by_key(|m| (!m.primary, m.bounds.x, m.bounds.y));
+    let left = monitors.iter().map(|m| m.bounds.x).min().unwrap_or(0);
+    let top = monitors.iter().map(|m| m.bounds.y).min().unwrap_or(0);
+    let right = monitors
+        .iter()
+        .map(|m| i64::from(m.bounds.x) + i64::from(m.bounds.width))
+        .max()
+        .unwrap_or(0);
+    let bottom = monitors
+        .iter()
+        .map(|m| i64::from(m.bounds.y) + i64::from(m.bounds.height))
+        .max()
+        .unwrap_or(0);
+    Ok(MonitorList {
+        virtual_desktop: Rect {
+            x: left,
+            y: top,
+            width: (right - i64::from(left)) as i32,
+            height: (bottom - i64::from(top)) as i32,
+        },
+        monitors,
+    })
 }
 
 fn wide_string(value: &[u16]) -> String {
@@ -411,6 +527,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
 
 enum Command {
     List(oneshot::Sender<Result<WindowList, String>>),
+    Monitors(oneshot::Sender<Result<MonitorList, String>>),
     Resolve(String, oneshot::Sender<Result<WindowTarget, String>>),
     Browser(u32, oneshot::Sender<Result<WindowTarget, String>>),
 }
@@ -446,6 +563,9 @@ impl DesktopService {
                         let _ = reply.send(Ok(WindowList {
                             windows: Vec::new(),
                         }));
+                    }
+                    Ok(Command::Monitors(reply)) => {
+                        let _ = reply.send(Err("Monitor discovery is unavailable".into()));
                     }
                     Ok(Command::Resolve(_, reply) | Command::Browser(_, reply)) => {
                         let _ = reply.send(Err(STALE.into()));
@@ -522,6 +642,11 @@ impl DesktopService {
                             });
                             let _ = reply.send(result);
                         }
+                        Ok(Command::Monitors(reply)) => {
+                            if !reply.is_closed() {
+                                let _ = reply.send(monitors());
+                            }
+                        }
                         Ok(Command::Resolve(id, reply)) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(registry.resolve(&id));
@@ -591,6 +716,14 @@ impl DesktopService {
     pub(crate) async fn list(&self) -> Result<WindowList, String> {
         let (reply, response) = oneshot::channel();
         self.send(Command::List(reply))?;
+        response
+            .await
+            .map_err(|_| "Desktop discovery stopped".to_string())?
+    }
+
+    pub(crate) async fn monitors(&self) -> Result<MonitorList, String> {
+        let (reply, response) = oneshot::channel();
+        self.send(Command::Monitors(reply))?;
         response
             .await
             .map_err(|_| "Desktop discovery stopped".to_string())?
@@ -679,7 +812,7 @@ pub(crate) fn move_to_primary(
         }
     }
     let before = target.snapshot()?;
-    if before.primary_supported {
+    if before.single_monitor && before.on_primary {
         return Ok(before);
     }
     let mut outer = RECT::default();
@@ -708,7 +841,7 @@ pub(crate) fn move_to_primary(
     loop {
         check()?;
         let current = target.snapshot()?;
-        if current.primary_supported {
+        if current.single_monitor && current.on_primary {
             return Ok(current);
         }
         thread::sleep(Duration::from_millis(8));
@@ -722,14 +855,13 @@ fn primary_origin(
     width: i32,
     height: i32,
 ) -> Result<(i32, i32), String> {
-    if !within_primary(
+    if !within(
         DesktopBounds {
             x: 0,
             y: 0,
             ..bounds
         },
-        width,
-        height,
+        Rect::at_origin(width, height),
     ) {
         return Err("Window is too large for the primary display; resize it first".into());
     }

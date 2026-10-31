@@ -2,6 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use enigo::{Axis, Button, Coordinate, Direction, InputError, InputResult, Mouse};
 
+use crate::{input::Desktop, motion::Rect};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Move(i32, i32),
@@ -12,6 +14,10 @@ pub(crate) enum Event {
 pub(crate) struct FakeState {
     pub position: (i32, i32),
     pub display: (i32, i32),
+    /// Overrides the desktop rectangle (default: the display anchored at the origin).
+    pub desktop: Option<Rect>,
+    /// Areas inside the desktop rectangle that are not on any monitor.
+    pub gaps: Vec<Rect>,
     pub events: Vec<Event>,
     pub failures: Vec<Event>,
 }
@@ -21,6 +27,8 @@ impl Default for FakeState {
         Self {
             position: (100, 100),
             display: (1000, 800),
+            desktop: None,
+            gaps: vec![],
             events: vec![],
             failures: vec![],
         }
@@ -83,6 +91,23 @@ impl Mouse for FakeMouse {
     }
 }
 
+impl Desktop for FakeMouse {
+    fn desktop(&self) -> InputResult<Rect> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .desktop
+            .unwrap_or(Rect::at_origin(state.display.0, state.display.1)))
+    }
+
+    fn on_screen(&self, point: (i32, i32)) -> bool {
+        let state = self.state.lock().unwrap();
+        let desktop = state
+            .desktop
+            .unwrap_or(Rect::at_origin(state.display.0, state.display.1));
+        desktop.contains(point) && !state.gaps.iter().any(|gap| gap.contains(point))
+    }
+}
+
 #[cfg(windows)]
 pub(crate) async fn assert_desktop_tools(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
@@ -98,6 +123,7 @@ pub(crate) async fn assert_desktop_tools(
             "capture_window",
             "click_mouse",
             "get_mouse_position",
+            "list_monitors",
             "list_windows",
             "move_mouse",
             "move_window_to_primary",

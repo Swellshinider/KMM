@@ -51,15 +51,17 @@ The default tools are `get_mouse_position`, `move_mouse`, `click_mouse`, and
 `scroll_mouse`. Read position and display dimensions before sending input.
 See [Mouse tools and limitations](docs/usage.md) for arguments and cancellation.
 
-On Windows, `--desktop` additionally enables `list_windows`, `activate_window`,
-`move_window_to_primary`, and `capture_window`. `--browser-cdp-port PORT` enables these tools plus
+On Windows, mouse tools reach every monitor (coordinates are negative left of or
+above the primary). `--desktop` additionally enables `list_monitors`, `list_windows`,
+`activate_window`, `move_window_to_primary`, and `capture_window`. `--browser-cdp-port PORT` enables these tools plus
 `observe_browser` and `click_element`. Start a dedicated browser separately, then
 discover and activate its window before observing and clicking. Browser clicks
 require its explicit `window_id`. Follow the [window and browser guide](docs/browser.md)
 for screenshots, calibration, and verified clicks. Ctrl+Alt+F9 stops input in
 desktop or browser mode until KMM is restarted.
 
-Multiple-monitor control and additional browser actions remain **pending**. See the
+Additional browser actions remain **pending**. Multi-monitor behavior was validated on
+one two-monitor layout; other layouts remain untested. See the
 [specification and priorities](docs/agents/specification.md#pending-deliveries).
 
 ## AI Coding Assistant

@@ -91,6 +91,76 @@ fn invalid_operations_emit_no_input() {
 }
 
 #[test]
+fn moves_reach_a_secondary_monitor_with_a_negative_origin() {
+    let (mut mouse, state) = FakeMouse::new();
+    let desktop = Rect {
+        x: -800,
+        y: 0,
+        width: 1800,
+        height: 800,
+    };
+    state.lock().unwrap().desktop = Some(desktop);
+    let position = perform(
+        &mut mouse,
+        Operation::Move {
+            x: -700,
+            y: 50,
+            duration_ms: Some(100),
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!((position.x, position.y), (-700, 50));
+    assert_eq!(position.desktop, desktop);
+    assert_eq!((position.width, position.height), (1000, 800));
+    // A cursor that starts on the secondary can move back to the primary.
+    perform(
+        &mut mouse,
+        Operation::Move {
+            x: 10,
+            y: 10,
+            duration_ms: Some(100),
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(state.lock().unwrap().position, (10, 10));
+}
+
+#[test]
+fn targets_outside_the_desktop_or_in_a_gap_emit_no_input() {
+    let (mut mouse, state) = FakeMouse::new();
+    {
+        let mut state = state.lock().unwrap();
+        state.desktop = Some(Rect {
+            x: -800,
+            y: -200,
+            width: 1800,
+            height: 1000,
+        });
+        // Monitors differ in height, leaving an empty corner above the primary's left half.
+        state.gaps = vec![Rect {
+            x: -800,
+            y: -200,
+            width: 800,
+            height: 200,
+        }];
+    }
+    for (x, y) in [(-801, 0), (1000, 0), (0, -201), (0, 800), (-700, -100)] {
+        let operation = Operation::Move {
+            x,
+            y,
+            duration_ms: None,
+        };
+        assert!(perform(&mut mouse, operation, || false).is_err(), "{x},{y}");
+    }
+    // A cursor stranded in a gap cannot start input.
+    state.lock().unwrap().position = (-700, -100);
+    assert!(perform(&mut mouse, Operation::Click(Button::Left), || false).is_err());
+    assert!(state.lock().unwrap().events.is_empty());
+}
+
+#[test]
 fn same_position_and_zero_scroll_emit_no_input() {
     let (mut mouse, state) = FakeMouse::new();
     perform(
@@ -248,7 +318,8 @@ async fn worker_serializes_motion_and_click() {
             x: 500,
             y: 400,
             width: 1000,
-            height: 800
+            height: 800,
+            desktop: Rect::at_origin(1000, 800)
         }
     );
     let events = &state.lock().unwrap().events;

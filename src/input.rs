@@ -18,19 +18,45 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-use crate::motion::{plan_motion, validate_position};
+use crate::motion::{Rect, plan_motion, validate_position};
+use enigo::InputResult;
 
-pub(crate) fn system_mouse() -> Result<Enigo, String> {
+/// A mouse that knows the area it may move in.
+pub(crate) trait Desktop: Mouse {
+    /// Bounding rectangle of all addressable pixels, in physical desktop coordinates.
+    fn desktop(&self) -> InputResult<Rect> {
+        let (width, height) = self.main_display()?;
+        Ok(Rect::at_origin(width, height))
+    }
+
+    /// Whether `point` lies on a display; the desktop rectangle may contain gaps.
+    fn on_screen(&self, point: (i32, i32)) -> bool {
+        self.desktop().is_ok_and(|desktop| desktop.contains(point))
+    }
+}
+
+#[cfg(not(windows))]
+impl Desktop for Enigo {}
+
+#[cfg(windows)]
+pub(crate) type SystemMouse = crate::system_mouse::SystemMouse;
+#[cfg(not(windows))]
+pub(crate) type SystemMouse = Enigo;
+
+pub(crate) fn system_mouse() -> Result<SystemMouse, String> {
     #[cfg(windows)]
     use_physical_pixels()?;
-    // shortcut: Enigo's macOS scaling and Linux display bounds need fixes before broader display support.
-    Enigo::new(&Settings {
+    // shortcut: macOS scaling and Linux display bounds still assume the main display only.
+    let enigo = Enigo::new(&Settings {
         open_prompt_to_get_permissions: false,
         ..Settings::default()
     })
     .map_err(|error| {
         format!("Cannot initialize OS input: {error}. Check desktop access and permissions.")
-    })
+    })?;
+    #[cfg(windows)]
+    let enigo = crate::system_mouse::SystemMouse(enigo);
+    Ok(enigo)
 }
 
 #[cfg(windows)]
@@ -54,8 +80,11 @@ pub(crate) fn use_physical_pixels() -> Result<(), String> {
 pub(crate) struct Position {
     pub x: i32,
     pub y: i32,
+    /// Primary display size, kept for older clients.
     pub width: i32,
     pub height: i32,
+    /// Every pixel the cursor can address; the origin is negative when a monitor is left of or above the primary.
+    pub desktop: Rect,
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +182,7 @@ impl MouseClient {
     pub(crate) fn spawn<F, M>(factory: F) -> std::io::Result<(Self, InputWorker)>
     where
         F: FnOnce() -> Result<M, String> + Send + 'static,
-        M: Mouse + 'static,
+        M: Desktop + 'static,
     {
         let (sender, receiver) = mpsc::sync_channel::<Work>(1);
         let shutdown = CancellationToken::new();
@@ -381,7 +410,7 @@ impl Drop for MouseTransaction {
 }
 
 #[cfg(any(windows, test))]
-fn run_transaction<M: Mouse>(
+fn run_transaction<M: Desktop>(
     mouse: &mut Result<M, String>,
     request: TransactionRequest,
     shutdown: &CancellationToken,
@@ -516,7 +545,7 @@ impl Drop for InputWorker {
 }
 
 fn perform(
-    mouse: &mut impl Mouse,
+    mouse: &mut impl Desktop,
     operation: Operation,
     cancelled: impl Fn() -> bool,
 ) -> Result<Position, String> {
@@ -524,7 +553,7 @@ fn perform(
 }
 
 fn perform_checked(
-    mouse: &mut impl Mouse,
+    mouse: &mut impl Desktop,
     operation: Operation,
     cancelled: impl Fn() -> bool,
     verify: impl Fn() -> Result<(), String>,
@@ -540,16 +569,26 @@ fn perform_checked(
     };
     check_cancelled()?;
     let display = mouse.main_display().map_err(|error| error.to_string())?;
-    validate_position((0, 0), display)?;
+    let desktop = mouse.desktop().map_err(|error| error.to_string())?;
+    validate_position((desktop.x, desktop.y), desktop)?;
     let start = mouse.location().map_err(|error| error.to_string())?;
     if !matches!(operation, Operation::Position) {
-        validate_position(start, display)?;
+        validate_position(start, desktop)?;
+        if !mouse.on_screen(start) {
+            return Err("Cursor is not on a display".into());
+        }
     }
     check_cancelled()?;
     match operation {
         Operation::Position => {}
         Operation::Move { x, y, duration_ms } => {
-            let steps = plan_motion(start, (x, y), display, duration_ms)?;
+            validate_position((x, y), desktop)?;
+            if !mouse.on_screen((x, y)) {
+                return Err("Position must be on a display".into());
+            }
+            // ponytail: intermediate samples may cross a gap between monitors; Windows clamps them
+            // and the validated target is always the last step. Route around gaps if that matters.
+            let steps = plan_motion(start, (x, y), desktop, duration_ms)?;
             let began = Instant::now();
             for step in steps.into_iter().skip(1) {
                 let deadline = began + step.at;
@@ -608,6 +647,7 @@ fn perform_checked(
         y,
         width: display.0,
         height: display.1,
+        desktop,
     })
 }
 

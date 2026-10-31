@@ -74,6 +74,46 @@ refusal, other display scales, page zoom, cancellation after pressure, and physi
 Ctrl+Alt+F9 activation remain unverified. macOS/Linux builds were not run locally;
 their existing CI jobs remain the cross-platform checks.
 
+### Multi-monitor delivery (2026-10-30)
+
+Automated: 72 unit tests plus 7 integration tests, Clippy with warnings denied, and
+`cargo fmt --check` passed. They cover negative-origin and gapped desktops with a
+simulated mouse, windows wholly inside or spanning secondary monitors on each side,
+browser geometry bound to a secondary monitor rectangle, the virtual-desktop
+`SendInput` normalization round trip, and a live check that `list_monitors` matches
+the Windows virtual-screen metrics on the development machine.
+
+Scripted: the primary-monitor Chrome evaluation (`--transport both`, debug build)
+passed 47 scenarios (23 stdio, 24 HTTP), the same as before this change, so the
+single-monitor path did not regress.
+
+Real hardware (2 monitors: 2560x1440 primary at 125% and a 1080x1920 portrait
+secondary at 100% whose origin is `-1080,0`), driven over real MCP on stdio with
+ad hoc scripts that are not committed:
+
+- 18 moves to the centre, all four corners, and cross-monitor travel in both directions
+  landed on the exact requested pixel, including the secondary's `(-1080,0)` and
+  `(-1,1919)` corners. The `SendInput` normalization is exact on this layout.
+- Targets one pixel outside the desktop, and points in the empty area below the
+  primary (inside the rectangle, on no monitor), were rejected without moving.
+- With a disposable Chrome started on each monitor in turn: activation, capture
+  (image-to-desktop mapping equals the window bounds), observation, a confirmed
+  `click_element`, and a second click reusing calibration all passed. Straddling the
+  monitor edge made `single_monitor` false, capture and click refused (`not_sent`),
+  and moving the window to the other monitor (a DPI change in both directions)
+  recalibrated and produced confirmed clicks. The cursor started on a different
+  monitor than the target for those cross-monitor clicks.
+
+**Not verified:** a secondary monitor to the right of, above, or below the primary; three
+or more monitors; changing the display layout or scale while running; Edge; page zoom.
+The browser evaluation runner's first trial (activating its own scratch window from
+another application) was denied by Windows on later runs, on the primary monitor
+as well, so it is not a multi-monitor result. Its first run passed 47 of 47; the
+cause of the later denials was not established (a 200 s foreground lock after
+injected input was suspected, but a run after 205 s of idle still failed). The
+secondary-monitor scenarios above were therefore run with a separate script instead
+of `--window-position`.
+
 ### Windows desktop validation (v0.1.0, stdio)
 
 The checks below used **stdio only**; for HTTP see

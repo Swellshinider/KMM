@@ -184,7 +184,8 @@ fn capture_geometry_must_stay_stable_but_focus_can_change() {
         dpi: 120,
         minimized: false,
         foreground: false,
-        primary_supported: true,
+        single_monitor: true,
+        on_primary: true,
     };
     let mut after = before.clone();
     after.foreground = true;

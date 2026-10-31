@@ -9,8 +9,8 @@ edges can limit curvature; this is not a guarantee of human or undetectable inpu
 
 | Tool | Arguments | Structured result |
 | --- | --- | --- |
-| `get_mouse_position` | None | `{ "x": ..., "y": ..., "width": ..., "height": ... }` |
-| `move_mouse` | Absolute integer `x`, `y`; optional integer `duration_ms` | Observed final `{ "x": ..., "y": ..., "width": ..., "height": ... }` |
+| `get_mouse_position` | None | `{ "x": ..., "y": ..., "width": ..., "height": ..., "desktop": { "x": ..., "y": ..., "width": ..., "height": ... } }` |
+| `move_mouse` | Absolute integer `x`, `y`; optional integer `duration_ms` | Observed final position, in the same shape as `get_mouse_position` |
 | `click_mouse` | `button`: `left` (default), `right`, or `middle` | `{ "completed": true }` |
 | `scroll_mouse` | Integer `amount`: -100 through 100; `axis`: `vertical` (default) or `horizontal` | `{ "completed": true }` |
 
@@ -18,20 +18,28 @@ edges can limit curvature; this is not a guarantee of human or undetectable inpu
 application performed an action. A zero scroll amount performs no input.
 Positive scroll amounts mean down/right; negative amounts mean up/left, in wheel steps.
 
-Coordinates use the primary display's native coordinate space with `(0, 0)` at its
-top-left: `0 <= x < width` and `0 <= y < height`. Windows 10+ uses physical pixels
-with per-monitor DPI awareness on the input thread. This was checked on one
-2560x1440 primary display at 125% scaling; other scale factors and multi-monitor
-layouts were not tested. Enigo 0.6.1 on macOS mixes display dimensions in physical pixels with
-cursor positions in points, which can produce incorrect coordinates on scaled/Retina
-displays. Those displays are unsupported in v1. On Linux/X11, Enigo reads the first
-advertised display mode rather than the active mode. Even on a single monitor,
-this can report incorrect bounds. Compare the position tool's width/height with
-your active desktop resolution before issuing input; configurations where they
-differ are unsupported in v1. Use a single display on Linux: primary-monitor
-discovery is also unreliable. Multi-monitor control is unsupported on every platform.
-Position queries can report a cursor outside the primary display; all mutating
-tools reject that starting position. Move targets must be in bounds.
+On Windows, coordinates are physical pixels in the virtual desktop: `(0, 0)` is
+the primary display's top-left, and monitors left of or above it have negative
+coordinates. `width`/`height` are the primary display's size, kept for older clients;
+`desktop` is the rectangle containing every monitor. `move_mouse` accepts any point
+on a monitor, so a target inside `desktop` but in a gap between differently sized
+monitors is rejected. Windows moves use `SendInput` with `MOUSEEVENTF_VIRTUALDESK`
+(Enigo only reaches the primary display). The input thread is per-monitor DPI aware;
+use `list_monitors` (desktop mode) for each monitor's bounds, DPI, and scale.
+The final position is read back from the OS after every move, so check it when
+monitors use different scales.
+
+Moves were checked on a 125% primary with a 100% portrait secondary on its left;
+other layouts (secondaries on other sides, three or more monitors) are untested, as
+listed in the [specification](agents/specification.md#4-support-two-or-more-monitors). On macOS
+and Linux, `desktop` is the main display at `(0, 0)` and multi-monitor control is
+unsupported: Enigo 0.6.1 on macOS mixes display dimensions in physical pixels with
+cursor positions in points (wrong on scaled/Retina displays), and on Linux/X11 it
+reads the first advertised display mode rather than the active one. Compare the
+position tool's width/height with your active desktop resolution before issuing
+input; configurations where they differ are unsupported.
+A cursor that is not on any monitor is reported by position queries, but every
+mutating tool rejects that starting position.
 
 Explicit durations must be 100–5000 ms, including moves to the current position.
 The default is `round(clamp(250 + Euclidean distance in pixels, 250, 1500))` ms.
@@ -55,7 +63,7 @@ Moving the physical mouse is **not** a pause signal: stop the client/server to r
 
 Windows UIPI and privilege boundaries may prevent input into elevated applications.
 This project does not bypass them. There are no kernel drivers, protection/evasion
-guarantees, multi-monitor control, dragging, keyboard input, remote or
+guarantees, multi-monitor control on macOS and Linux, dragging, keyboard input, remote or
 authenticated HTTP access, or HTTP transports other than loopback Streamable HTTP.
 Windows window discovery, activation, and screenshots are available through
 the optional [desktop tools](browser.md#desktop-window-tools).
