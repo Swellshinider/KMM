@@ -21,7 +21,9 @@ use crate::{
 
 #[cfg(windows)]
 use crate::browser_action::{
-    BrowserService, ClickResult, ElementClickParams, ObserveParams, ObservedBrowser,
+    BrowserService, ClickResult, ElementClickParams, FillFieldParams, FillResult, NavigateParams,
+    NavigateResult, ObserveParams, ObservedBrowser, ScrollElementParams, ScrollResult,
+    SelectTabParams, SelectTabResult,
 };
 #[cfg(windows)]
 use crate::{
@@ -98,7 +100,7 @@ struct ClickParams {
 
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum ScrollAxis {
+pub(crate) enum ScrollAxis {
     #[default]
     Vertical,
     Horizontal,
@@ -435,6 +437,78 @@ impl MouseServer {
         Ok(Json(
             browser
                 .click(&self.mouse, params, context.ct, deleted)
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Switch the dedicated browser window to another tab with Ctrl+PageDown, one step at a time, until the requested tab is focused. Activate the window first. Reports the tabs seen. Never automatically retry an uncertain switch; observe again afterwards.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn select_tab(
+        &self,
+        Parameters(params): Parameters<SelectTabParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<SelectTabResult>, String> {
+        let browser = self.browser.as_ref().ok_or("Browser tools are disabled")?;
+        let deleted = self.sessions.deleted(&context.extensions);
+        Ok(Json(
+            browser
+                .select_tab(&self.mouse, params, context.ct, deleted)
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Navigate the current tab of the dedicated browser window to an http:// or https:// URL by typing it into the address bar. Activate the window first. Confirmed only when the tab shows a new document at that address; all earlier element references then expire, so observe again. Never automatically retry an uncertain navigation.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn navigate(
+        &self,
+        Parameters(params): Parameters<NavigateParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<NavigateResult>, String> {
+        let browser = self.browser.as_ref().ok_or("Browser tools are disabled")?;
+        let deleted = self.sessions.deleted(&context.extensions);
+        Ok(Json(
+            browser
+                .navigate(&self.mouse, params, context.ct, deleted)
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Click a referenced text field (text-like input or textarea) and replace its content with the given text using the OS keyboard. Activate the window first. The text is never returned or logged; the result reports only whether the value matches and its length. Never automatically retry an uncertain entry.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn fill_field(
+        &self,
+        Parameters(params): Parameters<FillFieldParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<FillResult>, String> {
+        let browser = self.browser.as_ref().ok_or("Browser tools are disabled")?;
+        let deleted = self.sessions.deleted(&context.extensions);
+        Ok(Json(
+            browser
+                .fill_field(&self.mouse, params, context.ct, deleted)
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Scroll the nearest scrollable ancestor of a referenced element, or the page when no element is given, by -100 to 100 wheel steps (positive is down/right) using the OS mouse wheel. Activate the window first. Reports scroll offsets before and after; element bounds change, so observe again. Never automatically retry an uncertain scroll.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn scroll_element(
+        &self,
+        Parameters(params): Parameters<ScrollElementParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<ScrollResult>, String> {
+        let browser = self.browser.as_ref().ok_or("Browser tools are disabled")?;
+        let deleted = self.sessions.deleted(&context.extensions);
+        Ok(Json(
+            browser
+                .scroll_element(&self.mouse, params, context.ct, deleted)
                 .await,
         ))
     }

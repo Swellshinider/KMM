@@ -639,3 +639,109 @@ async fn shutdown_aborts_lease_and_discards_queued_input() {
     assert_eq!(transaction.click_state(), ClickState::NotSent);
     assert!(state.lock().unwrap().events.is_empty());
 }
+
+fn state_of(state: &AtomicU8) -> u8 {
+    state.load(Ordering::Acquire)
+}
+
+#[test]
+fn chords_always_release_control() {
+    for failed in [
+        Event::Key(Key::Control, Direction::Press),
+        Event::Key(letter('a'), Direction::Click),
+        Event::Key(Key::Control, Direction::Release),
+    ] {
+        let (mut mouse, events) = FakeMouse::new();
+        events.lock().unwrap().failures.push(failed);
+        let state = AtomicU8::new(0);
+        let input = Typed::Key(Keystroke::SelectAll);
+        assert!(type_checked(&mut mouse, &input, || false, || Ok(()), &state).is_err());
+        let recorded = events.lock().unwrap().events.clone();
+        assert_eq!(
+            recorded.last(),
+            Some(&Event::Key(Key::Control, Direction::Release))
+        );
+        assert_eq!(state_of(&state), 1);
+    }
+}
+
+#[test]
+fn keystrokes_send_the_expected_keys_and_finish_as_sent() {
+    for (keystroke, expected) in [
+        (
+            Keystroke::NextTab,
+            vec![
+                Event::Key(Key::Control, Direction::Press),
+                Event::Key(Key::PageDown, Direction::Click),
+                Event::Key(Key::Control, Direction::Release),
+            ],
+        ),
+        (
+            Keystroke::Enter,
+            vec![Event::Key(Key::Return, Direction::Click)],
+        ),
+        (
+            Keystroke::Delete,
+            vec![Event::Key(Key::Delete, Direction::Click)],
+        ),
+    ] {
+        let (mut mouse, events) = FakeMouse::new();
+        let state = AtomicU8::new(0);
+        type_checked(
+            &mut mouse,
+            &Typed::Key(keystroke),
+            || false,
+            || Ok(()),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(events.lock().unwrap().events, expected);
+        assert_eq!(state_of(&state), 2);
+    }
+}
+
+#[test]
+fn control_characters_in_text_emit_nothing() {
+    for text in ["a\nb", "tab\there", "nul\0", "\u{1b}"] {
+        let (mut mouse, events) = FakeMouse::new();
+        let state = AtomicU8::new(0);
+        let input = Typed::Text(text.into());
+        assert!(type_checked(&mut mouse, &input, || false, || Ok(()), &state).is_err());
+        assert!(events.lock().unwrap().events.is_empty());
+        assert_eq!(state_of(&state), 0);
+    }
+}
+
+#[test]
+fn failed_window_check_emits_no_keys() {
+    let (mut mouse, events) = FakeMouse::new();
+    let state = AtomicU8::new(0);
+    let input = Typed::Key(Keystroke::FocusAddressBar);
+    let result = type_checked(
+        &mut mouse,
+        &input,
+        || false,
+        || Err("lost focus".into()),
+        &state,
+    );
+    assert_eq!(result, Err("lost focus".into()));
+    assert!(events.lock().unwrap().events.is_empty());
+    assert_eq!(state_of(&state), 0);
+}
+
+#[test]
+fn typing_stops_between_characters_and_stays_uncertain() {
+    let (mut mouse, events) = FakeMouse::new();
+    let state = AtomicU8::new(0);
+    let checks = std::cell::Cell::new(0);
+    // The first check runs before any key; the next two allow "ab", then typing is cancelled.
+    let cancelled = || {
+        checks.set(checks.get() + 1);
+        checks.get() > 4
+    };
+    let input = Typed::Text("abcdef".into());
+    assert!(type_checked(&mut mouse, &input, cancelled, || Ok(()), &state).is_err());
+    let typed: Vec<_> = events.lock().unwrap().events.clone();
+    assert!(!typed.is_empty() && typed.len() < 6, "{typed:?}");
+    assert_eq!(state_of(&state), 1);
+}

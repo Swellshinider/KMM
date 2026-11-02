@@ -114,6 +114,43 @@ injected input was suspected, but a run after 205 s of idle still failed). The
 secondary-monitor scenarios above were therefore run with a separate script instead
 of `--window-position`.
 
+### Browser actions delivery (2026-11-01)
+
+Added `select_tab`, `navigate`, `fill_field` and `scroll_element` (OS keyboard and wheel
+only) plus keyboard support in the input worker. On this Windows checkout
+`cargo test --all-targets --locked` passed 89 tests (82 unit, 4 HTTP, 3 stdio),
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` and
+`cargo build --release --locked` passed, and the runner's `--self-test` and syntax
+check passed. These use fake input and no desktop. They cover the key sequences,
+Ctrl release after a failed chord, refusal when the window check fails, cancellation
+between typed characters, control characters in text, URL validation and page
+matching, and the tool schemas (strict inputs, text and URL bounds, result states, no
+text field in the fill result).
+
+Real desktop: after a first stdio run that stopped at a runner assertion comparing
+floating-point scroll offsets exactly (now a tolerance), and several runs that Windows
+denied window activation in the first scenario (as recorded for the multi-monitor
+delivery above, while the machine had no user input for hours), the release executable
+passed `node tests/browser_eval.mjs --browser chrome --transport both` once input had
+been given at the machine: 29 of 29 scenarios over stdio and 30 of 30 over HTTP, each
+with a fresh disposable profile. They are the earlier 23 plus: tab selection (including
+an unknown tab and an already current tab sending nothing), navigation requirements
+(non-current tab, seven refused addresses, no document change), navigation to a new
+document with stale references afterwards, field entry (text, replacement, clearing,
+a password with non-ASCII characters, trusted input events, no content in observations
+or results, refused read-only/checkbox/button/control-character/overlong targets),
+scrolling (list and page, trusted wheel events, reported offsets matching the page,
+refusals at a limit, without overflow and for zero), the combined flow, and on HTTP
+session deletion during movement. Reports are `target/browser-eval/run-jWA7vB/results.jsonl`
+(stdio) and `run-8G4aHo/results.jsonl` (HTTP); they are ignored and not distributed. A
+search of both for the typed texts found none.
+
+Not verified: Edge; address-bar autocomplete and search-versus-URL behavior in other
+browser versions or locales; IME text entry; cancellation while typing and focus loss
+between key presses on a real browser; `select_tab` with three or more tabs; typed text
+much longer than the fixtures use; a secondary monitor or other display scales; page
+zoom. macOS and Linux builds were not run locally; their CI jobs remain.
+
 ### Windows desktop validation (v0.1.0, stdio)
 
 The checks below used **stdio only**; for HTTP see
@@ -200,6 +237,27 @@ a disposable scratch window on the primary display:
 - Submit invalid coordinates, duration, button, axis, and scroll amount; confirm no input.
 - Move the cursor off the primary display if available; verify mutations fail and queries work.
 - Close the client/server and confirm input stops; reconnect and verify normal operation.
+
+## Testing as an MCP client
+
+KMM is an MCP server. Whoever implements a change, human or AI assistant, verifies it
+by using the server as a client would, not by asking someone else to try it:
+
+1. Build the release executable and run the checks in [Validation](#validation).
+2. Start KMM over stdio (`kernel-mouse-move.exe [--desktop | --browser-cdp-port PORT]`)
+   or HTTP (`--http`), and drive it through MCP: `initialize`, `tools/list`, then
+   `tools/call` for each changed tool, including refusals and cancellation.
+3. For desktop and browser tools, run the [browser evaluation](browser.md#measurement-and-evaluation)
+   on both transports. It is an MCP client that owns a disposable browser profile and
+   scratch window. The assistant runs it and reads the saved JSONL and images.
+4. Report the evidence separately as simulated, scripted desktop, or model-driven, and
+   say exactly what could not run and why. Do not tell the user to run the trials unless
+   Windows refuses the run in this session (for example foreground activation denied)
+   and the assistant has retried and diagnosed it first; then give the exact command.
+
+The runner moves the real cursor and sends real keys on the machine it runs on, but only
+into its own disposable windows; the input worker refuses keys when the bound browser
+window is not in the foreground. Ctrl+Alt+F9 stops KMM input.
 
 ## Reviewing changes
 

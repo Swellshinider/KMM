@@ -9,8 +9,8 @@ CDP input, DOM `click()`, or a browser library's synthetic click helper.
 The browser path supports Windows, one dedicated browser window and the main
 document. The browser's complete content area must lie on a single monitor, which
 may be any connected monitor; KMM refuses windows spanning two monitors because Chrome
-has one device pixel ratio per window. Iframes, pinch zoom, device
-emulation, keyboard entry, and browser navigation tools remain outside this delivery.
+has one device pixel ratio per window. Iframes, pinch zoom, device emulation, drag and
+drop, and arbitrary key presses remain outside this delivery.
 
 ## Desktop window tools
 
@@ -203,6 +203,45 @@ All sessions and both old/new tools share its one-waiter queue. Session deletion
 request cancellation, shutdown and transaction drop stop the remaining work.
 HTTP connection loss by itself retains the lifecycle limitations documented in
 [the transport guide](setup.md#lifecycle-differences-from-stdio).
+
+## Tabs, navigation, fields and scrolling
+
+`select_tab`, `navigate`, `fill_field` and `scroll_element` use OS input only, like
+`click_element`. Each requires `window_id` and `tab_id`, holds the input lease for at
+most ten seconds, and is stopped by cancellation, session deletion or Ctrl+Alt+F9.
+Keys are sent only while the bound browser window is in the foreground and unchanged,
+and only from a closed set (Ctrl+A, Ctrl+L, Ctrl+PageDown, Enter, Delete and text).
+Results report `command` (`not_sent`, `sent`, `unknown`) separately from `result`
+(`confirmed`, `unconfirmed`). Input that may have been delivered before a failure is
+`unknown`. **Nothing is ever retried automatically**; observe again first.
+
+| Tool | What it does | Confirmed when |
+| --- | --- | --- |
+| `select_tab` | Presses Ctrl+PageDown until `tab_id` is the focused tab (at most one full cycle). | The requested tab is focused. An already current tab sends nothing. |
+| `navigate` | Presses Ctrl+L, checks the page lost focus, types an `http://` or `https://` URL, presses Delete and Enter. | The tab shows a new document at the requested scheme, host, port and path. |
+| `fill_field` | Clicks a text-like `input` or `textarea`, checks it is focused, presses Ctrl+A and types the text. | The field value equals the text. |
+| `scroll_element` | Moves over the nearest scrollable ancestor of an element (or the page) and turns the wheel. | A trusted wheel event arrived and the scroll offset changed. |
+
+Details that matter when using them:
+
+- `navigate` refuses other schemes (`file:`, `javascript:`, `data:`, `chrome:`), whitespace
+  and control characters before sending anything. A new document expires every earlier
+  element reference. Redirects, a default port written out, or autocomplete that changes
+  the address leave the result `unconfirmed`; the address bar may still hold typed text.
+- `select_tab` presses the shortcut once per tab and re-checks which tab is focused
+  after each press, so tabs it passes stay switched. Tab order is not assumed.
+- `fill_field` never returns or logs the text. The result has `value_matches` and the
+  value `length`, and observations still exclude field values. Password fields are
+  allowed under the same rule. Read-only, disabled and `contenteditable` targets,
+  selects, checkboxes and text containing control characters (including newlines) are
+  refused. An empty `text` clears the field. Screenshots can still show field contents.
+- `scroll_element` takes `amount` from -100 to 100 (not zero; positive is down or right)
+  and an `axis`. It refuses a target with nothing to scroll, one already at its limit in
+  that direction, or one where a different scrollable area is under the pointer. The
+  result gives `before` and `after` offsets. Elements move when the page scrolls, so
+  observe again before the next action; element references stay valid.
+- Calibration, window binding and the pointer checks are the same as for clicks, so
+  `fill_field` and `scroll_element` need a calibrated window geometry too.
 
 ## Coordinates and checks
 

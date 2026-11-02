@@ -32,6 +32,32 @@
       truncated: [...text(element)].length > 300,
     };
   };
+  const scrollable = (element, axis) => {
+    const style = getComputedStyle(element);
+    const horizontal = axis === "horizontal";
+    const overflow = horizontal ? style.overflowX : style.overflowY;
+    const extent = horizontal ? element.scrollWidth - element.clientWidth : element.scrollHeight - element.clientHeight;
+    return extent > 1 && (overflow === "auto" || overflow === "scroll");
+  };
+  // The element that would consume a wheel event over `element`.
+  const scroller = (element, axis) => {
+    for (let node = element; node; node = node.parentElement || node.getRootNode().host) {
+      if (node === document.documentElement || node === document.body) break;
+      if (scrollable(node, axis)) return node;
+    }
+    return document.scrollingElement;
+  };
+  const offsets = element => ({
+    left: element.scrollLeft, top: element.scrollTop,
+    max_left: element.scrollWidth - element.clientWidth, max_top: element.scrollHeight - element.clientHeight,
+  });
+  const fillable = element => !element.disabled && !element.readOnly && (element instanceof HTMLTextAreaElement ||
+    (element instanceof HTMLInputElement && ["text", "search", "url", "tel", "email", "password", "number"].includes(element.type)));
+  const focusedElement = () => {
+    let element = document.activeElement;
+    while (element && element.shadowRoot && element.shadowRoot.activeElement) element = element.shadowRoot.activeElement;
+    return element;
+  };
   const same = (a, b) => Object.keys(a).every(key => Math.abs(a[key] - b[key]) < 0.01);
   const active = () => {
     if (document.visibilityState !== "visible" || !document.hasFocus()) throw new Error("Browser document is not focused");
@@ -42,10 +68,20 @@
     active();
     const info = inspect(current.target);
     if (!info || !info.visible || info.disabled) throw new Error("Target is missing, hidden or disabled");
-    if (!current.expected.isConnected || current.expected.ownerDocument !== document) throw new Error("Expected element is stale");
-    if (text(current.expected) === current.expectedText) throw new Error("Expected text is already present before the click");
+    if (current.expected) {
+      if (!current.expected.isConnected || current.expected.ownerDocument !== document) throw new Error("Expected element is stale");
+      if (text(current.expected) === current.expectedText) throw new Error("Expected text is already present before the click");
+    }
     const r = info.bounds;
-    const point = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    let box = r;
+    if (current.kind === "scroll") {
+      // Aim at the visible part of the scroll area; a page or list is usually taller than the viewport.
+      const left = Math.max(r.x, 0), top = Math.max(r.y, 0);
+      const right = Math.min(r.x + r.width, innerWidth), bottom = Math.min(r.y + r.height, innerHeight);
+      if (right - left < 1 || bottom - top < 1) throw new Error("Scroll area is outside the viewport");
+      box = { x: left, y: top, width: right - left, height: bottom - top };
+    }
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
     if (point.x < 0 || point.y < 0 || point.x >= innerWidth || point.y >= innerHeight)
       throw new Error("Target is outside the viewport; scroll explicitly before clicking");
     let hit = document.elementFromPoint(point.x, point.y);
@@ -54,7 +90,9 @@
       if (!inner || inner === hit) break;
       hit = inner;
     }
-    if (hit !== current.target && !current.target.contains(hit)) throw new Error("Target is obstructed");
+    if (current.kind === "scroll") {
+      if (!hit || scroller(hit, current.axis) !== current.target) throw new Error("Another scrollable area is under the pointer");
+    } else if (hit !== current.target && !current.target.contains(hit)) throw new Error("Target is obstructed");
     return { bounds: r, point, viewport: viewport() };
   };
   const stable = async current => {
@@ -71,6 +109,9 @@
     pointer = { x: event.clientX, y: event.clientY, time_stamp: event.timeStamp };
     pointerTarget = event.composedPath()[0];
   }, true);
+  addEventListener("wheel", event => {
+    if (action && action.dispatching && event.isTrusted && event.composedPath().includes(action.target)) action.wheelReceived = true;
+  }, { capture: true, passive: true });
   addEventListener("click", event => {
     if (action && action.dispatching && event.isTrusted && event.button === 0 && event.composedPath().includes(action.target)) action.clickReceived = true;
   }, true);
@@ -81,9 +122,16 @@
       local_evaluation: location.protocol === "http:" && location.hostname === "127.0.0.1" &&
         !!document.querySelector('meta[name="kmm-evaluation"][content="1"]'),
     }),
-    arm: async (target, expected, expectedText) => {
+    // kind: "click" needs an expected element; "field" and "scroll" take expected = null.
+    arm: async (target, expected, expectedText, kind = "click", axis = "vertical") => {
       if (action) throw new Error("A browser action is already armed");
-      const current = { target, expected, expectedText, clickReceived: false, dispatching: false, id: ++sequence };
+      if (kind === "field" && !fillable(target)) throw new Error("Target is not a fillable text field");
+      if (kind === "scroll") {
+        target = scroller(target, axis);
+        if ((axis === "horizontal" ? offsets(target).max_left : offsets(target).max_top) < 1)
+          throw new Error("Nothing to scroll in that direction");
+      }
+      const current = { target, expected, expectedText, kind, axis, clickReceived: false, wheelReceived: false, dispatching: false, id: ++sequence };
       action = current;
       // Abandoned actions cannot keep recording clicks indefinitely.
       current.timer = setTimeout(() => { if (action === current) action = null; }, 11000);
@@ -96,7 +144,7 @@
       }
       if (action !== current) throw new Error("Browser action expired or document changed");
       current.initial = initial;
-      return { ...initial, ...globalThis.__kmm.state(), action_id: current.id };
+      return { ...initial, ...globalThis.__kmm.state(), action_id: current.id, scroll: kind === "scroll" ? offsets(target) : null };
     },
     revalidate: async id => {
       if (!action || action.id !== id) throw new Error("Browser action expired or document changed");
@@ -113,13 +161,27 @@
       if (!same(current.bounds, action.initial.bounds) || !same(current.viewport, action.initial.viewport))
         throw new Error("Target or viewport changed after preparation");
       action.clickReceived = false;
+      action.wheelReceived = false;
       action.dispatching = true;
       return true;
     },
     status: id => {
       if (!action || action.id !== id) throw new Error("Browser action expired or document changed");
-      if (!action.expected.isConnected) throw new Error("Expected element is stale");
-      return { click_received: action.clickReceived, expected: text(action.expected) === action.expectedText };
+      if (action.expected && !action.expected.isConnected) throw new Error("Expected element is stale");
+      return {
+        click_received: action.clickReceived,
+        expected: action.expected ? text(action.expected) === action.expectedText : true,
+        focused: focusedElement() === action.target,
+        wheel_received: action.wheelReceived,
+        scroll: action.kind === "scroll" ? offsets(action.target) : null,
+      };
+    },
+    // Reports only whether the value matches and its length; the value itself never leaves the page.
+    fieldValue: (id, value) => {
+      if (!action || action.id !== id || action.kind !== "field" || !action.target.isConnected)
+        throw new Error("Browser action expired or document changed");
+      const current = action.target.value;
+      return { value_matches: current === value, length: [...current].length };
     },
     finish: id => {
       if (action && (id === undefined || action.id === id)) {

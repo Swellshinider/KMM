@@ -339,7 +339,7 @@ class Mcp {
     await this.notify('notifications/initialized');
     const listed = await this.request('tools/list');
     const names = listed.tools.map(tool => tool.name).sort();
-    for (const name of ['get_mouse_position', 'move_mouse', 'click_mouse', 'scroll_mouse', 'observe_browser', 'click_element', 'list_windows', 'activate_window', 'capture_window', 'move_window_to_primary']) {
+    for (const name of ['get_mouse_position', 'move_mouse', 'click_mouse', 'scroll_mouse', 'observe_browser', 'click_element', 'list_windows', 'activate_window', 'capture_window', 'move_window_to_primary', 'select_tab', 'navigate', 'fill_field', 'scroll_element']) {
       assert(names.includes(name), `Missing MCP tool: ${name}`);
     }
   }
@@ -427,10 +427,14 @@ async function browserPath(name) {
   throw new Error(`${name} was not found in standard Windows installation locations`);
 }
 
+const fixturePages = { '/': 'index.html', '/actions.html': 'actions.html', '/next.html': 'next.html' };
+
 async function fixtureServer() {
-  const html = await readFile(join(root, 'tests/fixtures/browser/index.html'));
+  const pages = new Map();
+  for (const [path, file] of Object.entries(fixturePages)) pages.set(path, await readFile(join(root, 'tests/fixtures/browser', file)));
   const server = createServer((request, response) => {
-    if (request.url !== '/') { response.writeHead(404); response.end(); return; }
+    const html = pages.get(request.url);
+    if (!html) { response.writeHead(404); response.end(); return; }
     response.writeHead(200, {
       'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
       'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'",
@@ -735,6 +739,192 @@ async function runSuite(mcp, fixture, transport, report, desktop) {
     } finally { action.abandon(); }
   };
   await trial('MCP cancellation during movement stops before pressure', () => interruptDuringMovement(false));
+
+  // Tabs, navigation, field entry and scrolling run in a second tab so the first tab keeps the click fixture.
+  const find = (state, role, name) => {
+    const element = state.elements.find(item => item.role === role && item.name === name);
+    assert(element, `Observation must include ${role} "${name}"`);
+    return element;
+  };
+  const noInput = (result, label) => {
+    assert.equal(result.command, 'not_sent', label);
+    assert.equal(result.result, 'unconfirmed', label);
+  };
+  const openTab = async path => {
+    const { targetId } = await desktop.browser.call('Target.createTarget', { url: `${desktop.baseUrl}${path}` });
+    const page = await Cdp.connect(`ws://127.0.0.1:${desktop.port}/devtools/page/${targetId}`);
+    await until(async () => { try { return await page.evaluate('document.readyState === "complete"'); } catch { return false; } }, 'new tab');
+    return { id: targetId, page };
+  };
+  const observeTab = id => until(async () => {
+    try {
+      const state = await mcp.tool('observe_browser');
+      return state.current_tab === id ? state : null;
+    } catch { return null; }
+  }, 'focused tab');
+  const select = (state, id) => mcp.tool('select_tab', { window_id: state.window_id, tab_id: id });
+  const actionsPage = () => tabB.page.evaluate('window.kmmActions.snapshot()');
+  let tabB;
+  let firstTab;
+  await mcp.tool('activate_window', { window_id: selected.window_id });
+  await trial('tab selection reaches another tab and an already current tab sends nothing', async () => {
+    tabB = await openTab('next.html');
+    const state = await observeTab(tabB.id);
+    assert.equal(state.tabs.length, 2);
+    firstTab = state.tabs.find(tab => tab.tab_id !== tabB.id).tab_id;
+    noInput(await select(state, 'no-such-tab'), 'unknown tab');
+    const same = await select(state, tabB.id);
+    assert.equal(same.command, 'not_sent');
+    assert.equal(same.result, 'confirmed');
+    const back = await select(state, firstTab);
+    assert.equal(back.result, 'confirmed');
+    assert.equal(back.command, 'sent');
+    assert.equal(back.current_tab, firstTab);
+    assert.equal((await mcp.tool('observe_browser')).current_tab, firstTab);
+    const forth = await select(state, tabB.id);
+    assert.equal(forth.result, 'confirmed');
+    assert.equal((await mcp.tool('observe_browser')).current_tab, tabB.id);
+    return { back, forth };
+  });
+  await trial('navigation requires the current tab and an http(s) address', async () => {
+    const state = await observeTab(tabB.id);
+    assert.equal((await select(state, firstTab)).result, 'confirmed');
+    noInput(await mcp.tool('navigate', { window_id: state.window_id, tab_id: tabB.id, url: `${desktop.baseUrl}actions.html` }), 'tab not current');
+    assert.equal((await select(state, tabB.id)).result, 'confirmed');
+    const refused = ['javascript:alert(1)', 'file:///C:/Windows/win.ini', 'data:text/html,hi', 'chrome://settings', 'http://exa mple.com/', 'https://', 'about:blank'];
+    for (const url of refused) {
+      noInput(await mcp.tool('navigate', { window_id: state.window_id, tab_id: tabB.id, url }), url);
+    }
+    const after = await observeTab(tabB.id);
+    assert.equal(after.document_id, state.document_id, 'Refused navigation must not change the document');
+    return { refused: refused.length };
+  });
+  await trial('navigation loads a new document and expires earlier references', async () => {
+    const before = await observeTab(tabB.id);
+    const go = find(before, 'button', 'Go');
+    const out = find(before, 'status', 'Result');
+    const url = `${desktop.baseUrl}actions.html`;
+    const result = await mcp.tool('navigate', { window_id: before.window_id, tab_id: tabB.id, url });
+    assert.equal(result.command, 'sent');
+    assert.equal(result.result, 'confirmed');
+    assert.notEqual(result.document_id, before.document_id);
+    assert.equal(result.current_tab, tabB.id);
+    assert.equal(result.url, url);
+    const stale = await mcp.tool('click_element', {
+      window_id: before.window_id, tab_id: tabB.id, element_id: go.element_id, expect: { element_id: out.element_id, text: 'Done' },
+    });
+    noInput(stale, 'stale reference after navigation');
+    assert.equal((await actionsPage()).events.filter(event => event.type === 'click').length, 0);
+    return result;
+  });
+  await trial('field entry replaces text, reports no content, and refuses unsuitable targets', async () => {
+    await tabB.page.evaluate('window.kmmActions.reset(); true');
+    const state = await observeTab(tabB.id);
+    const common = { window_id: state.window_id, tab_id: tabB.id };
+    const name = find(state, 'textbox', 'Name');
+    const secret = find(state, 'textbox', 'Secret');
+    const fill = (field, text) => mcp.tool('fill_field', { ...common, element_id: field.element_id, text });
+    const plain = 'Ada Lovelace';
+    const first = await fill(name, plain);
+    assert.equal(first.command, 'sent');
+    assert.equal(first.event, 'received');
+    assert.equal(first.result, 'confirmed');
+    assert.equal(first.value_matches, true);
+    assert.equal(first.length, plain.length);
+    assert.equal((await actionsPage()).name, plain);
+    const replaced = await fill(name, 'Grace');
+    assert.equal(replaced.result, 'confirmed');
+    assert.equal((await actionsPage()).name, 'Grace');
+    const cleared = await fill(name, '');
+    assert.equal(cleared.result, 'confirmed');
+    assert.equal(cleared.length, 0);
+    assert.equal((await actionsPage()).name, '');
+    const password = 'hunter2 \u00e9\u4e16 secret';
+    const entered = await fill(secret, password);
+    assert.equal(entered.result, 'confirmed');
+    assert.equal(entered.length, [...password].length);
+    const page = await actionsPage();
+    assert.equal(page.secret, password);
+    assert(page.events.filter(event => event.type === 'input').every(event => event.isTrusted), 'Typed input must be trusted');
+    const observed = JSON.stringify(await mcp.tool('observe_browser'));
+    for (const text of [plain, 'Grace', password]) {
+      assert(!observed.includes(text), 'Field content must not appear in observations');
+    }
+    assert(!JSON.stringify([first, replaced, cleared, entered]).includes(password), 'Entered text must not appear in results');
+    const lockedBefore = (await actionsPage()).locked;
+    noInput(await fill(find(state, 'textbox', 'Locked'), 'x'), 'read-only field');
+    noInput(await fill(find(state, 'checkbox', 'Agree'), 'x'), 'checkbox');
+    noInput(await fill(find(state, 'button', 'List action'), 'x'), 'button');
+    noInput(await fill(name, 'line one\nline two'), 'control characters');
+    noInput(await fill(name, 'x'.repeat(1001)), 'overlong text');
+    assert.equal((await actionsPage()).locked, lockedBefore);
+    return { first, replaced, cleared, entered: { ...entered, value_matches: entered.value_matches } };
+  });
+  await trial('scrolling moves a list or the page and refuses a limit or missing overflow', async () => {
+    await tabB.page.evaluate('window.kmmActions.reset(); true');
+    const state = await observeTab(tabB.id);
+    const common = { window_id: state.window_id, tab_id: tabB.id };
+    const item = find(state, 'button', 'List action');
+    const scroll = args => mcp.tool('scroll_element', { ...common, ...args });
+    const list = await scroll({ element_id: item.element_id, amount: 3 });
+    assert.equal(list.command, 'sent');
+    assert.equal(list.event, 'received');
+    assert.equal(list.result, 'confirmed');
+    assert(list.after.top > list.before.top);
+    let page = await actionsPage();
+    assert(Math.abs(page.listTop - list.after.top) < 0.01, 'Reported list offset must match the page');
+    assert.equal(page.pageTop, 0, 'Scrolling the list must not scroll the page');
+    const up = await scroll({ element_id: item.element_id, amount: -20 });
+    assert.equal(up.result, 'confirmed');
+    assert.equal(up.after.top, 0);
+    noInput(await scroll({ element_id: item.element_id, amount: -1 }), 'list already at its start');
+    noInput(await scroll({ element_id: item.element_id, amount: 1, axis: 'horizontal' }), 'no horizontal overflow');
+    noInput(await scroll({ amount: 0 }), 'zero amount');
+    const whole = await scroll({ amount: 10 });
+    assert.equal(whole.result, 'confirmed');
+    assert(whole.after.top > 0);
+    page = await actionsPage();
+    assert(Math.abs(page.pageTop - whole.after.top) < 0.01, 'Reported page offset must match the page');
+    assert(page.events.filter(event => event.type === 'wheel').every(event => event.isTrusted), 'Wheel input must be trusted');
+    noInput(await scroll({ amount: 1 }), 'page already at its end');
+    return { list, whole };
+  });
+  await trial('combined flow: select tab, navigate, fill, scroll, then a verified click', async () => {
+    let state = await observeTab(tabB.id);
+    assert.equal((await select(state, firstTab)).result, 'confirmed');
+    state = await observeTab(firstTab);
+    assert.equal((await select(state, tabB.id)).result, 'confirmed');
+    state = await observeTab(tabB.id);
+    const staleName = find(state, 'textbox', 'Name');
+    const next = await mcp.tool('navigate', { window_id: state.window_id, tab_id: tabB.id, url: `${desktop.baseUrl}next.html` });
+    assert.equal(next.result, 'confirmed');
+    const back = await mcp.tool('navigate', { window_id: state.window_id, tab_id: tabB.id, url: `${desktop.baseUrl}actions.html` });
+    assert.equal(back.result, 'confirmed');
+    await tabB.page.evaluate('window.kmmActions.reset(); true');
+    noInput(await mcp.tool('fill_field', { window_id: state.window_id, tab_id: tabB.id, element_id: staleName.element_id, text: 'stale' }), 'stale field reference');
+    state = await observeTab(tabB.id);
+    const common = { window_id: state.window_id, tab_id: tabB.id };
+    const filled = await mcp.tool('fill_field', { ...common, element_id: find(state, 'textbox', 'Name').element_id, text: 'Combined flow' });
+    assert.equal(filled.result, 'confirmed');
+    const scrolled = await mcp.tool('scroll_element', { ...common, amount: 10 });
+    assert.equal(scrolled.result, 'confirmed');
+    state = await observeTab(tabB.id);
+    const result = await mcp.tool('click_element', {
+      ...common, element_id: find(state, 'button', 'Press bottom button').element_id,
+      expect: { element_id: find(state, 'status', 'Pressed').element_id, text: 'Pressed: 1' },
+    });
+    assert.equal(result.command, 'sent');
+    assert.equal(result.event, 'received');
+    assert.equal(result.result, 'confirmed');
+    const page = await actionsPage();
+    assert.equal(page.name, 'Combined flow');
+    assert.equal(page.presses, 1);
+    assert.equal(page.events.filter(event => event.type === 'click' && event.target === 'press').length, 1);
+    return { filled: filled.result, scrolled: scrolled.result, clicked: result.result };
+  });
+  tabB.page.close();
+  await desktop.browser.call('Target.closeTarget', { targetId: tabB.id });
+  await observeTab(firstTab);
   if (transport === 'http') {
     await trial('HTTP session deletion during movement stops before pressure', () => interruptDuringMovement(true));
   }
@@ -792,12 +982,12 @@ async function run(config) {
     mcp = new Mcp(startProcess(config.binary, args), transport);
     await mcp.initialize();
     scratch = await scratchWindow(directory);
-    const passed = await runSuite(mcp, fixture, transport, report, { scratch, browser: browserCdp, browserPid, browserWindowId, directory });
+    const passed = await runSuite(mcp, fixture, transport, report, { scratch, browser: browserCdp, browserPid, browserWindowId, directory, baseUrl: url, port });
     await scratch.close();
     scratch = null;
     await mcp.close();
     mcp = null;
-    const skipped = ['other Windows display scales', 'page zoom 125%', 'forced activation denial', 'focus loss during pressure', 'secondary-monitor refusal', 'cancellation after pressure', 'global hotkey', 'protected/unavailable capture'];
+    const skipped = ['other Windows display scales', 'page zoom 125%', 'forced activation denial', 'focus loss during pressure', 'secondary-monitor refusal', 'cancellation after pressure', 'global hotkey', 'protected/unavailable capture', 'address-bar autocomplete variants', 'IME text entry', 'cancellation during typing'];
     if (transport !== 'http') skipped.push('HTTP session deletion during movement');
     await appendFile(report, `${JSON.stringify({ summary: true, passed, browser: config.browser, transports: [transport], skipped })}\n`);
     console.log(`${passed} checks passed. Report: ${report}`);
@@ -869,6 +1059,11 @@ async function selfTest() {
   assert.equal(messages[1].params.requestId, action.id);
   const html = await readFile(join(root, 'tests/fixtures/browser/index.html'), 'utf8');
   assert(html.includes('<meta name="kmm-evaluation" content="1">'));
+  for (const [path, file] of Object.entries(fixturePages)) {
+    const page = await readFile(join(root, 'tests/fixtures/browser', file), 'utf8');
+    assert(page.includes('<meta name="kmm-evaluation" content="1">'), `${path} must carry the evaluation marker`);
+    assert(!/<script[^>]+src=|https?:\/\/(?!127\.0\.0\.1)/.test(page.replace(/<meta[^>]*>/g, '')), `${path} must make no external requests`);
+  }
   const nodes = new Map();
   class FixtureNode {
     constructor(id) { this.id = id; this.listeners = new Map(); this.attributes = new Map(); this.style = {}; this.classList = { toggle() {} }; }

@@ -25,6 +25,7 @@ use tokio::{
 const PAGE_HELPER: &str = include_str!("browser_page.js");
 const WORLD: &str = "kmm-observation";
 const GROUP: &str = "kmm-observation";
+const FOCUSED: &str = "document.visibilityState === 'visible' && document.hasFocus()";
 
 /// Uses chromiumoxide's connection lifecycle without its synthetic input helpers.
 #[derive(Serialize)]
@@ -133,10 +134,52 @@ pub(crate) struct PointerSample {
     pub target_matches: bool,
 }
 
+/// Scroll position of an element in CSS pixels, with the furthest reachable position.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq)]
+pub(crate) struct Offsets {
+    pub left: f64,
+    pub top: f64,
+    pub max_left: f64,
+    pub max_top: f64,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ActionStatus {
     pub click_received: bool,
     pub expected: bool,
+    pub focused: bool,
+    pub wheel_received: bool,
+    pub scroll: Option<Offsets>,
+}
+
+/// Whether a field holds the requested text; the text itself never leaves the page.
+#[derive(Debug, Deserialize)]
+pub(crate) struct FieldValue {
+    pub value_matches: bool,
+    pub length: usize,
+}
+
+/// What the page helper arms for one action.
+pub(crate) enum Aim<'a> {
+    Click {
+        target: &'a str,
+        expected: &'a str,
+        text: &'a str,
+    },
+    Field {
+        target: &'a str,
+    },
+    /// The nearest scrollable ancestor of `element`, or the page when there is none.
+    Scroll {
+        element: Option<&'a str>,
+        horizontal: bool,
+    },
+}
+
+pub(crate) struct Snapshot {
+    pub tabs: Vec<Tab>,
+    pub current_tab: String,
+    pub document_id: String,
 }
 
 pub(crate) struct BrowserAction {
@@ -148,6 +191,7 @@ pub(crate) struct BrowserAction {
     pub viewport: Viewport,
     pub point: (f64, f64),
     pub local_evaluation: bool,
+    pub scroll_before: Option<Offsets>,
     finished: bool,
     action_id: u64,
 }
@@ -294,16 +338,35 @@ impl BrowserClient {
         })
     }
 
+    /// The focused tab and its document identity; every navigation or replacement changes `document_id`.
+    pub(crate) async fn snapshot(&self) -> Result<Snapshot, String> {
+        let mut state = self.state.lock().await;
+        let (tabs, current_tab, page, context) = current_page(&mut state, &self.calls).await?;
+        let epoch = document(&mut state, &page, &current_tab, context, &self.calls).await?;
+        Ok(Snapshot {
+            tabs,
+            current_tab,
+            document_id: format!("d{epoch}"),
+        })
+    }
+
+    /// Whether the tab's page holds keyboard focus; false while the address bar has it.
+    pub(crate) async fn tab_has_focus(&self, tab_id: &str) -> Result<bool, String> {
+        let state = self.state.lock().await;
+        let page = state
+            .browser
+            .get_page(tab_id.to_owned().into())
+            .await
+            .map_err(|_| "Browser page is not ready".to_string())?;
+        let context = isolated_world(&page, &self.calls).await?;
+        Ok(evaluate(&page, &self.calls, context, FOCUSED, false).await? == true)
+    }
+
     pub(crate) async fn prepare(
         &self,
         tab_id: &str,
-        target_id: &str,
-        expected_id: &str,
-        expected_text: &str,
+        aim: Aim<'_>,
     ) -> Result<BrowserAction, String> {
-        if expected_text.chars().count() > 300 {
-            return Err("Expected text must be at most 300 characters".into());
-        }
         let mut state = self.state.clone().lock_owned().await;
         let (_, current_tab, page, context) = current_page(&mut state, &self.calls).await?;
         if tab_id != current_tab {
@@ -320,20 +383,79 @@ impl BrowserClient {
         )
         .await?;
         let doc = &state.documents[tab_id];
-        let target = parse_element(target_id, epoch, &doc.exposed)?;
-        let expected = parse_element(expected_id, epoch, &doc.exposed)?;
-        if !is_interactive(&doc.exposed[&target]) {
-            return Err("Click target is not an interactive element".into());
-        }
-        let target_object = resolve(&page, &self.calls, context, target).await?;
-        let expected_object = resolve(&page, &self.calls, context, expected).await?;
-        let params = json!({
-            "objectId":target_object,
-            "functionDeclaration":"function(expected,text){return globalThis.__kmm.arm(this,expected,text)}",
-            "arguments":[{"objectId":expected_object},{"value":expected_text}],
-            "awaitPromise":true,"returnByValue":true,
-        });
-        let result = page_rpc(&page, &self.calls, "Runtime.callFunctionOn", params).await?;
+        let arm = |object: String, declaration: &str, arguments: Value| {
+            json!({
+                "objectId":object,"functionDeclaration":declaration,"arguments":arguments,
+                "awaitPromise":true,"returnByValue":true,
+            })
+        };
+        let result = match aim {
+            Aim::Click {
+                target,
+                expected,
+                text,
+            } => {
+                if text.chars().count() > 300 {
+                    return Err("Expected text must be at most 300 characters".into());
+                }
+                let target = parse_element(target, epoch, &doc.exposed)?;
+                let expected = parse_element(expected, epoch, &doc.exposed)?;
+                if !is_interactive(&doc.exposed[&target]) {
+                    return Err("Click target is not an interactive element".into());
+                }
+                let target = resolve(&page, &self.calls, context, target).await?;
+                let expected = resolve(&page, &self.calls, context, expected).await?;
+                let params = arm(
+                    target,
+                    "function(expected,text){return globalThis.__kmm.arm(this,expected,text)}",
+                    json!([{"objectId":expected},{"value":text}]),
+                );
+                page_rpc(&page, &self.calls, "Runtime.callFunctionOn", params).await?
+            }
+            Aim::Field { target } => {
+                let target = parse_element(target, epoch, &doc.exposed)?;
+                if !matches!(
+                    doc.exposed[&target].as_str(),
+                    "textbox" | "searchbox" | "spinbutton"
+                ) {
+                    return Err("Target is not a text field".into());
+                }
+                let target = resolve(&page, &self.calls, context, target).await?;
+                let params = arm(
+                    target,
+                    "function(){return globalThis.__kmm.arm(this,null,'','field')}",
+                    json!([]),
+                );
+                page_rpc(&page, &self.calls, "Runtime.callFunctionOn", params).await?
+            }
+            Aim::Scroll {
+                element: Some(element),
+                horizontal,
+            } => {
+                let element = parse_element(element, epoch, &doc.exposed)?;
+                let element = resolve(&page, &self.calls, context, element).await?;
+                let axis = if horizontal { "horizontal" } else { "vertical" };
+                let declaration = format!(
+                    "function(){{return globalThis.__kmm.arm(this,null,'','scroll','{axis}')}}"
+                );
+                let params = arm(element, &declaration, json!([]));
+                page_rpc(&page, &self.calls, "Runtime.callFunctionOn", params).await?
+            }
+            Aim::Scroll {
+                element: None,
+                horizontal,
+            } => {
+                let axis = if horizontal { "horizontal" } else { "vertical" };
+                let expression = format!(
+                    "globalThis.__kmm.arm(document.scrollingElement,null,'','scroll','{axis}')"
+                );
+                let params = json!({
+                    "expression":expression,"contextId":context,
+                    "awaitPromise":true,"returnByValue":true,
+                });
+                page_rpc(&page, &self.calls, "Runtime.evaluate", params).await?
+            }
+        };
         let initial = returned(result)?;
         let viewport: Viewport = decode(initial["viewport"].clone())?;
         if ![viewport.width, viewport.height, viewport.dpr]
@@ -354,6 +476,10 @@ impl BrowserClient {
         let action_id = initial["action_id"]
             .as_u64()
             .ok_or("Invalid browser action identifier")?;
+        let scroll_before = match &initial["scroll"] {
+            Value::Null => None,
+            scroll => Some(decode(scroll.clone())?),
+        };
         Ok(BrowserAction {
             _state: state,
             page,
@@ -363,6 +489,7 @@ impl BrowserClient {
             viewport,
             point,
             local_evaluation: initial["local_evaluation"] == true,
+            scroll_before,
             finished: false,
             action_id,
         })
@@ -401,6 +528,18 @@ impl BrowserAction {
         decode(
             self.evaluate(
                 &format!("globalThis.__kmm.status({})", self.action_id),
+                false,
+            )
+            .await?,
+        )
+    }
+
+    /// Compares the armed field with `text` inside the page and reports only match and length.
+    pub(crate) async fn field_value(&self, text: &str) -> Result<FieldValue, String> {
+        let text = rmcp::serde_json::to_string(text).map_err(|_| "Cannot encode field text")?;
+        decode(
+            self.evaluate(
+                &format!("globalThis.__kmm.fieldValue({}, {text})", self.action_id),
                 false,
             )
             .await?,
@@ -494,29 +633,8 @@ async fn current_page(
             .get_page(tab_id.clone().into())
             .await
             .map_err(|_| "Browser page is not ready".to_string())?;
-        let tree = page_rpc(&page, calls, "Page.getFrameTree", json!({})).await?;
-        let frame = tree["frameTree"]["frame"]["id"]
-            .as_str()
-            .ok_or("Cannot identify main browser frame")?;
-        let world = page_rpc(
-            &page,
-            calls,
-            "Page.createIsolatedWorld",
-            json!({"frameId":frame,"worldName":WORLD}),
-        )
-        .await?;
-        let context = world["executionContextId"]
-            .as_i64()
-            .ok_or("Cannot create isolated browser observation world")?;
-        let focused = evaluate(
-            &page,
-            calls,
-            context,
-            "document.visibilityState === 'visible' && document.hasFocus()",
-            false,
-        )
-        .await?
-            == true;
+        let context = isolated_world(&page, calls).await?;
+        let focused = evaluate(&page, calls, context, FOCUSED, false).await? == true;
         tabs.push(Tab {
             tab_id: tab_id.clone(),
             title: compact(info["title"].as_str().unwrap_or(""), 160),
@@ -536,6 +654,23 @@ async fn current_page(
     state.documents.retain(|tab, _| live_tabs.contains(tab));
     let (tab_id, page, context) = active.pop().unwrap();
     Ok((tabs, tab_id, page, context))
+}
+
+async fn isolated_world(page: &Page, calls: &AtomicU64) -> Result<i64, String> {
+    let tree = page_rpc(page, calls, "Page.getFrameTree", json!({})).await?;
+    let frame = tree["frameTree"]["frame"]["id"]
+        .as_str()
+        .ok_or("Cannot identify main browser frame")?;
+    let world = page_rpc(
+        page,
+        calls,
+        "Page.createIsolatedWorld",
+        json!({"frameId":frame,"worldName":WORLD}),
+    )
+    .await?;
+    world["executionContextId"]
+        .as_i64()
+        .ok_or("Cannot create isolated browser observation world".into())
 }
 
 async fn document(
@@ -644,6 +779,44 @@ fn compact(value: &str, length: usize) -> String {
     value.chars().take(length).collect()
 }
 
+/// Accepts only `http(s)` addresses without whitespace or control characters.
+pub(crate) fn validate_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("URL must start with http:// or https://")?;
+    if url.chars().count() > 2048
+        || rest.is_empty()
+        || rest.starts_with('/')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("URL must be at most 2048 characters with a host and no whitespace".into());
+    }
+    Ok(())
+}
+
+/// Whether the tab's displayed address is the requested page: same scheme, host, port and path.
+/// The query and fragment are not shown by `display_url`, so they are not compared.
+pub(crate) fn same_page(requested: &str, shown: &str) -> bool {
+    let normal = |url: &str| {
+        let url = display_url(url);
+        let url = url.trim_end_matches('/');
+        // Scheme and host are case-insensitive; the path is not.
+        match url.split_once("://").map(|(scheme, rest)| {
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            (
+                scheme.to_lowercase(),
+                authority.to_lowercase(),
+                path.to_owned(),
+            )
+        }) {
+            Some(parts) => parts,
+            None => (String::new(), url.to_lowercase(), String::new()),
+        }
+    };
+    normal(requested) == normal(shown)
+}
+
 fn display_url(value: &str) -> String {
     let value = value.split(['?', '#']).next().unwrap_or("");
     if let Some((scheme, rest)) = value.split_once("://") {
@@ -730,6 +903,10 @@ fn returned(value: Value) -> Result<Value, String> {
             "A browser action is already armed",
             "Browser action expired or document changed",
             "Target or viewport changed after preparation",
+            "Target is not a fillable text field",
+            "Nothing to scroll in that direction",
+            "Scroll area is outside the viewport",
+            "Another scrollable area is under the pointer",
         ];
         return Err(ERRORS
             .iter()

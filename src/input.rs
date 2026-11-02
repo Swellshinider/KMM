@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -21,8 +21,8 @@ use std::sync::{
 use crate::motion::{Rect, plan_motion, validate_position};
 use enigo::InputResult;
 
-/// A mouse that knows the area it may move in.
-pub(crate) trait Desktop: Mouse {
+/// A mouse and keyboard that know the area the cursor may move in.
+pub(crate) trait Desktop: Mouse + Keyboard {
     /// Bounding rectangle of all addressable pixels, in physical desktop coordinates.
     fn desktop(&self) -> InputResult<Rect> {
         let (width, height) = self.main_display()?;
@@ -102,6 +102,24 @@ pub(crate) enum Operation {
     },
 }
 
+/// The only keys KMM can send; a closed set keeps browser input auditable.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keystroke {
+    SelectAll,
+    FocusAddressBar,
+    NextTab,
+    Enter,
+    Delete,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Typed {
+    Key(Keystroke),
+    Text(String),
+}
+
 struct Request {
     operation: Operation,
     cancelled: CancellationToken,
@@ -130,6 +148,12 @@ enum TransactionCommand {
         #[cfg(windows)]
         guard: Option<ContentGeometry>,
         reply: oneshot::Sender<Result<Position, String>>,
+    },
+    #[cfg(windows)]
+    Type {
+        input: Typed,
+        guard: ContentGeometry,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     #[cfg(windows)]
     Geometry {
@@ -356,6 +380,24 @@ impl MouseTransaction {
         self.receive(response).await
     }
 
+    /// Sends keys only while `guard`'s browser window stays foreground and unchanged.
+    #[cfg(windows)]
+    pub(crate) async fn type_guarded(
+        &mut self,
+        input: Typed,
+        guard: ContentGeometry,
+    ) -> Result<(), String> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(TransactionCommand::Type {
+                input,
+                guard,
+                reply,
+            })
+            .map_err(queue_error)?;
+        self.receive(response).await
+    }
+
     #[cfg(windows)]
     pub(crate) async fn geometry(
         &mut self,
@@ -455,7 +497,7 @@ fn run_transaction<M: Desktop>(
                 #[cfg(windows)]
                 let point = match operation {
                     Operation::Move { x, y, .. } => Some((x, y)),
-                    Operation::Click(_) => last_target
+                    Operation::Click(_) | Operation::Scroll { .. } => last_target
                         .filter(|(previous, _)| Some(*previous) == guard)
                         .map(|(_, point)| point),
                     _ => None,
@@ -468,9 +510,10 @@ fn run_transaction<M: Desktop>(
                             .ok_or("A guarded operation requires a selected window")?
                             .verify()?;
                         guard.verify(point)?;
-                        if matches!(operation, Operation::Click(_)) {
-                            let point =
-                                point.ok_or("A guarded click requires a preceding guarded move")?;
+                        if matches!(operation, Operation::Click(_) | Operation::Scroll { .. }) {
+                            let point = point.ok_or(
+                                "A guarded click or scroll requires a preceding guarded move",
+                            )?;
                             if crate::native::cursor_position()? != point {
                                 return Err("Cursor moved after target validation".into());
                             }
@@ -491,6 +534,23 @@ fn run_transaction<M: Desktop>(
                 {
                     last_target = Some((guard, (x, y)));
                 }
+                let _ = reply.send(result);
+            }
+            #[cfg(windows)]
+            TransactionCommand::Type {
+                input,
+                guard,
+                reply,
+            } => {
+                let stopped = || cancelled() || reply.is_closed();
+                let verify = || {
+                    window_target
+                        .as_ref()
+                        .ok_or("Keyboard input requires a selected window")?
+                        .verify()?;
+                    guard.verify(None)
+                };
+                let result = type_checked(mouse, &input, stopped, verify, &request.click_state);
                 let _ = reply.send(result);
             }
             #[cfg(windows)]
@@ -649,6 +709,91 @@ fn perform_checked(
         height: display.1,
         desktop,
     })
+}
+
+/// Holds Ctrl around `key` and always releases it, as clicks always release the button.
+#[cfg(any(windows, test))]
+fn chord(keyboard: &mut impl Keyboard, key: Key) -> Result<(), String> {
+    let pressed = keyboard.key(Key::Control, Direction::Press);
+    let clicked = if pressed.is_ok() {
+        keyboard.key(key, Direction::Click)
+    } else {
+        Ok(())
+    };
+    let released = keyboard.key(Key::Control, Direction::Release);
+    if released.is_err() {
+        let _ = keyboard.key(Key::Control, Direction::Release);
+    }
+    pressed
+        .and(clicked)
+        .and(released)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn letter(c: char) -> Key {
+    #[cfg(windows)]
+    return match c {
+        'a' => Key::A,
+        _ => Key::L,
+    };
+    #[cfg(not(windows))]
+    Key::Unicode(c)
+}
+
+/// Sends keys one at a time, re-checking cancellation and the window before each.
+///
+/// `state` ends at 2 (sent) only when everything was delivered, and stays 1 (unknown) after a
+/// partial send, because already-delivered keys cannot be taken back.
+#[cfg(any(windows, test))]
+fn type_checked(
+    keyboard: &mut impl Keyboard,
+    input: &Typed,
+    cancelled: impl Fn() -> bool,
+    verify: impl Fn() -> Result<(), String>,
+    state: &AtomicU8,
+) -> Result<(), String> {
+    let check = || {
+        if cancelled() {
+            Err("Mouse operation cancelled".to_string())
+        } else {
+            verify()
+        }
+    };
+    if let Typed::Text(text) = input
+        && text.chars().any(char::is_control)
+    {
+        return Err("Text must not contain control characters".into());
+    }
+    check()?;
+    state.store(1, Ordering::Release);
+    match input {
+        Typed::Key(key) => {
+            let result = match key {
+                Keystroke::SelectAll => chord(keyboard, letter('a')),
+                Keystroke::FocusAddressBar => chord(keyboard, letter('l')),
+                Keystroke::NextTab => chord(keyboard, Key::PageDown),
+                Keystroke::Enter => keyboard
+                    .key(Key::Return, Direction::Click)
+                    .map_err(|e| e.to_string()),
+                Keystroke::Delete => keyboard
+                    .key(Key::Delete, Direction::Click)
+                    .map_err(|e| e.to_string()),
+            };
+            result?;
+        }
+        Typed::Text(text) => {
+            let mut buffer = [0; 4];
+            for c in text.chars() {
+                check()?;
+                keyboard
+                    .text(c.encode_utf8(&mut buffer))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    state.store(2, Ordering::Release);
+    Ok(())
 }
 
 #[cfg(test)]
