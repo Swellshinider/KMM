@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(any(windows, test))]
+use enigo::Key;
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::oneshot;
