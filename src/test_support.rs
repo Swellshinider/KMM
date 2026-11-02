@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use enigo::{Axis, Button, Coordinate, Direction, InputError, InputResult, Mouse};
+use enigo::{Axis, Button, Coordinate, Direction, InputError, InputResult, Key, Keyboard, Mouse};
 
 use crate::{input::Desktop, motion::Rect};
 
@@ -9,6 +9,8 @@ pub(crate) enum Event {
     Move(i32, i32),
     Button(Button, Direction),
     Scroll(i32, Axis),
+    Key(Key, Direction),
+    Text(String),
 }
 
 pub(crate) struct FakeState {
@@ -88,6 +90,24 @@ impl Mouse for FakeMouse {
 
     fn location(&self) -> InputResult<(i32, i32)> {
         Ok(self.state.lock().unwrap().position)
+    }
+}
+
+impl Keyboard for FakeMouse {
+    fn fast_text(&mut self, _text: &str) -> InputResult<Option<()>> {
+        Ok(None)
+    }
+
+    fn text(&mut self, text: &str) -> InputResult<()> {
+        self.record(Event::Text(text.into()))
+    }
+
+    fn key(&mut self, key: Key, direction: Direction) -> InputResult<()> {
+        self.record(Event::Key(key, direction))
+    }
+
+    fn raw(&mut self, _scan: u16, _direction: Direction) -> InputResult<()> {
+        Err(InputError::Simulate("raw keys are not used"))
     }
 }
 

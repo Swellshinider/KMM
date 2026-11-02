@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="kmm-evaluation" content="1">
+  <title>KMM actions evaluation</title>
+  <style>
+    :root { font: 16px/1.5 system-ui, sans-serif; color: #17202a; background: #eef1f5; }
+    body { margin: 0; }
+    main { padding: 16px 24px; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .row { margin: 6px 0; }
+    input[type="text"], input[type="password"] { width: 240px; padding: 6px 8px; font: inherit; }
+    #list { width: 300px; height: 110px; margin: 10px 0; overflow: auto; border: 2px solid #526071; background: white; }
+    #list div { padding: 4px 8px; }
+    #bottom { margin-top: 900px; }
+    button { min-width: 180px; min-height: 40px; font: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>KMM actions evaluation</h1>
+    <p>Disposable page for tab, navigation, field and scroll checks. It makes no external requests.</p>
+    <div class="row"><label>Name <input id="name-field" type="text" autocomplete="off"></label></div>
+    <div class="row"><label>Secret <input id="secret-field" type="password" autocomplete="off"></label></div>
+    <div class="row"><label>Locked <input id="readonly-field" type="text" value="locked" readonly></label></div>
+    <div class="row"><label><input id="agree" type="checkbox"> Agree</label></div>
+    <div id="list" tabindex="0" role="region" aria-label="Item list"></div>
+    <div id="bottom">
+      <button id="press" type="button">Press bottom button</button>
+      <output id="pressed" role="status" aria-label="Pressed" aria-live="polite">Pressed: 0</output>
+    </div>
+  </main>
+  <script>
+    (() => {
+      const q = id => document.getElementById(id);
+      const list = q('list');
+      for (let item = 1; item <= 30; item++) {
+        const row = document.createElement('div');
+        if (item === 3) {
+          const button = document.createElement('button');
+          button.id = 'list-button';
+          button.type = 'button';
+          button.textContent = 'List action';
+          row.append(button);
+        } else {
+          row.textContent = `Item ${item}`;
+        }
+        list.append(row);
+      }
+      let presses = 0;
+      let events = [];
+      q('press').addEventListener('click', () => {
+        presses++;
+        q('pressed').textContent = `Pressed: ${presses}`;
+      });
+      for (const type of ['input', 'wheel', 'click']) {
+        document.addEventListener(type, event => {
+          events.push({ type, isTrusted: event.isTrusted, target: event.target.id || event.target.tagName });
+          if (events.length > 10000) events.shift();
+        }, { capture: true, passive: true });
+      }
+      window.kmmActions = Object.freeze({
+        reset() {
+          for (const id of ['name-field', 'secret-field']) q(id).value = '';
+          list.scrollTop = 0;
+          scrollTo(0, 0);
+          presses = 0;
+          events = [];
+          q('pressed').textContent = 'Pressed: 0';
+        },
+        snapshot() {
+          return {
+            name: q('name-field').value, secret: q('secret-field').value, locked: q('readonly-field').value,
+            listTop: list.scrollTop, pageTop: scrollY, presses, events: events.slice(),
+          };
+        },
+      });
+    })();
+  </script>
+</body>
+</html>

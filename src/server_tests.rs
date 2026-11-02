@@ -86,7 +86,19 @@ fn call(name: &'static str, arguments: Value) -> CallToolRequestParams {
 #[test]
 fn browser_tool_schemas_require_a_postcondition_and_expose_dispatch_states() {
     let tools = MouseServer::browser_tool_router().list_all();
-    assert_eq!(tools.len(), 2);
+    let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "click_element",
+            "fill_field",
+            "navigate",
+            "observe_browser",
+            "scroll_element",
+            "select_tab"
+        ]
+    );
     let click = tools
         .iter()
         .find(|tool| tool.name == "click_element")
@@ -115,6 +127,60 @@ fn browser_tool_schemas_require_a_postcondition_and_expose_dispatch_states() {
         definitions["ResultState"]["enum"],
         json!(["confirmed", "unconfirmed"])
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn new_browser_tools_declare_bounded_strict_inputs_and_result_states() {
+    let tools = MouseServer::browser_tool_router().list_all();
+    let schema = |name: &str| {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        (
+            rmcp::serde_json::to_value(&tool.input_schema).unwrap(),
+            rmcp::serde_json::to_value(&tool.output_schema).unwrap(),
+        )
+    };
+    for (name, required) in [
+        ("select_tab", &["window_id", "tab_id"][..]),
+        ("navigate", &["window_id", "tab_id", "url"]),
+        ("fill_field", &["window_id", "tab_id", "element_id", "text"]),
+        ("scroll_element", &["window_id", "tab_id", "amount"]),
+    ] {
+        let (input, output) = schema(name);
+        assert_eq!(input["type"], "object", "{name}");
+        assert_eq!(input["additionalProperties"], false, "{name}");
+        for key in ["anyOf", "oneOf", "allOf"] {
+            assert!(input.get(key).is_none(), "{name} {key}");
+        }
+        for field in required {
+            assert!(
+                input["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            );
+        }
+        assert_eq!(
+            output["$defs"]["CommandState"]["enum"],
+            json!(["not_sent", "sent", "unknown"]),
+            "{name}"
+        );
+    }
+    assert_eq!(schema("navigate").0["properties"]["url"]["maxLength"], 2048);
+    assert_eq!(
+        schema("fill_field").0["properties"]["text"]["maxLength"],
+        1000
+    );
+    let scroll = &schema("scroll_element").0["properties"]["amount"];
+    assert_eq!(
+        (&scroll["minimum"], &scroll["maximum"]),
+        (&json!(-100), &json!(100))
+    );
+    // The entered text must never be part of a result.
+    let (_, fill) = schema("fill_field");
+    let properties = fill["properties"].as_object().unwrap();
+    assert!(properties.contains_key("value_matches") && properties.contains_key("length"));
+    assert!(!properties.contains_key("text") && !properties.contains_key("value"));
 }
 
 #[tokio::test]

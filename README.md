@@ -54,14 +54,17 @@ See [Mouse tools and limitations](docs/usage.md) for arguments and cancellation.
 On Windows, mouse tools reach every monitor (coordinates are negative left of or
 above the primary). `--desktop` additionally enables `list_monitors`, `list_windows`,
 `activate_window`, `move_window_to_primary`, and `capture_window`. `--browser-cdp-port PORT` enables these tools plus
-`observe_browser` and `click_element`. Start a dedicated browser separately, then
-discover and activate its window before observing and clicking. Browser clicks
-require its explicit `window_id`. Follow the [window and browser guide](docs/browser.md)
+`observe_browser`, `click_element`, `select_tab`, `navigate`, `fill_field` and
+`scroll_element`. Start a dedicated browser separately, then discover and activate
+its window before observing and acting. Every browser action requires the explicit
+`window_id`. Follow the [window and browser guide](docs/browser.md)
 for screenshots, calibration, and verified clicks. Ctrl+Alt+F9 stops input in
 desktop or browser mode until KMM is restarted.
 
-Additional browser actions remain **pending**. Multi-monitor behavior was validated on
-one two-monitor layout; other layouts remain untested. See the
+Browser tabs, navigation, field entry and scrolling use the OS keyboard and wheel
+and are described in the [browser guide](docs/browser.md#tabs-navigation-fields-and-scrolling).
+Multi-monitor behavior was validated on one two-monitor layout; other layouts remain
+untested. See the
 [specification and priorities](docs/agents/specification.md#pending-deliveries).
 
 ## AI Coding Assistant
@@ -70,6 +73,12 @@ Read the [current specification](docs/agents/specification.md),
 [architecture](docs/architecture.md), and [development guide](docs/development.md)
 before changing behavior. This repository does not currently contain a committed
 `AGENTS.md`; follow the instructions supplied by the user and development host.
+
+KMM is an MCP server, so an AI coding assistant tests it by acting as an MCP client:
+build it, start it over stdio or HTTP, and call its tools itself (directly, or through
+the [browser evaluation runner](docs/browser.md#measurement-and-evaluation)). Do not
+hand desktop or MCP testing back to the user; report what was run, what failed, and
+what could not be run. See [Testing as an MCP client](docs/development.md#testing-as-an-mcp-client).
 
 ## Documentation
 

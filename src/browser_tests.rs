@@ -172,3 +172,62 @@ fn queries_search_visible_text_and_prioritize_accessible_names() {
     assert_eq!(candidates.len(), 60);
     assert_eq!(candidates[0].0, 59);
 }
+
+#[test]
+fn urls_must_be_plain_http_or_https_addresses() {
+    for url in [
+        "http://127.0.0.1:3789/a.html",
+        "https://example.com",
+        "https://a.b/c?d=1#e",
+    ] {
+        assert!(validate_url(url).is_ok(), "{url}");
+    }
+    for url in [
+        "",
+        "ftp://example.com",
+        "file:///C:/secret.txt",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "chrome://settings",
+        "about:blank",
+        "https://",
+        "https:///path",
+        "https://exa mple.com",
+        "https://example.com/
+",
+        "https://example.com/	",
+        " https://example.com",
+        "HTTPS://example.com",
+    ] {
+        assert!(validate_url(url).is_err(), "{url:?}");
+    }
+    assert!(validate_url(&format!("https://e.com/{}", "a".repeat(2048))).is_err());
+}
+
+#[test]
+fn navigation_matches_scheme_host_port_and_path_only() {
+    assert!(same_page(
+        "http://127.0.0.1:3789/next.html",
+        "http://127.0.0.1:3789/next.html"
+    ));
+    assert!(same_page(
+        "http://127.0.0.1:3789/next.html?a=1#b",
+        "http://127.0.0.1:3789/next.html"
+    ));
+    assert!(same_page("https://Example.COM", "https://example.com/"));
+    assert!(same_page(
+        "https://user:pw@example.com/x",
+        "https://example.com/x"
+    ));
+    assert!(!same_page("https://example.com/x", "https://example.com/y"));
+    assert!(!same_page("https://example.com/x", "https://example.com/X"));
+    assert!(!same_page("http://example.com/x", "https://example.com/x"));
+    assert!(!same_page(
+        "http://127.0.0.1:3789/",
+        "http://127.0.0.1:3790/"
+    ));
+    assert!(!same_page(
+        "https://example.com/x",
+        "https://evil.example.com/x"
+    ));
+}

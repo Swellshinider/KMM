@@ -4,7 +4,8 @@
 //! moves are sent here with `MOUSEEVENTF_VIRTUALDESK`. Everything else is Enigo's.
 
 use enigo::{
-    Axis, Button, Coordinate, Direction, EVENT_MARKER, Enigo, InputError, InputResult, Mouse,
+    Axis, Button, Coordinate, Direction, EVENT_MARKER, Enigo, InputError, InputResult, Key,
+    Keyboard, Mouse,
 };
 use windows_sys::Win32::{
     Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
@@ -31,6 +32,25 @@ pub(crate) struct SystemMouse(pub Enigo);
 fn normalize(position: i32, origin: i32, extent: i32) -> i32 {
     let offset = i64::from(position) - i64::from(origin);
     (offset * 65536 + i64::from(extent) - 1).div_euclid(i64::from(extent)) as i32
+}
+
+impl Keyboard for SystemMouse {
+    fn fast_text(&mut self, text: &str) -> InputResult<Option<()>> {
+        self.0.fast_text(text)
+    }
+
+    // Enigo's Windows `text` is its real implementation; the default would send single keys.
+    fn text(&mut self, text: &str) -> InputResult<()> {
+        self.0.text(text)
+    }
+
+    fn key(&mut self, key: Key, direction: Direction) -> InputResult<()> {
+        self.0.key(key, direction)
+    }
+
+    fn raw(&mut self, scan: u16, direction: Direction) -> InputResult<()> {
+        self.0.raw(scan, direction)
+    }
 }
 
 impl Mouse for SystemMouse {
