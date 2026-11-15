@@ -15,7 +15,7 @@ separates those trials from simulated tests and the remaining model-driven or ma
 - [x] Bind browser actions to the selected dedicated browser window.
 
 `list_windows` returns server-instance opaque IDs, native/process identity checks,
-and destruction tracking. Every activation, capture, and browser action has an
+and destruction tracking. Every activation, capture, and browser input action has an
 explicit `window_id`; there is no implicit per-session selection. Browser actions
 remain restricted to one window in the connected dedicated profile.
 

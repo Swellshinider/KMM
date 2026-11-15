@@ -79,15 +79,20 @@ Mouse tools were also driven over stdio and HTTP by scripts against a disposable
 WinForms window that records the input it receives (2560x1440 primary at 125%):
 single left, right and middle clicks; vertical and horizontal scroll with `2`, `-2`
 and `0`; exact endpoints at the corners and a timed move; invalid calls rejected
-without moving the pointer; MCP cancellation, session `DELETE`, stdin close (exit
-code 0) and Ctrl+C during a move all stopped input; sampled HTTP moves showed a
-curved, eased path; an `Origin` header got 403. `move_window_to_primary` was checked
+without moving the pointer; MCP cancellation (both transports), session `DELETE` (HTTP)
+and stdin close (stdio, exit code 0) during a move all stopped input; Ctrl+C during a
+move was checked over HTTP only, on a separate instance, with a scripted client and a
+test terminal; sampled HTTP moves showed a curved, eased path; an `Origin` header got 403. `move_window_to_primary` was checked
 live over HTTP (move, re-read DPI and bounds, activate, confirm a click by capture),
-and a Codex CLI native call to `get_mouse_position` succeeded against the shared server.
+and a Codex CLI native call to `get_mouse_position` (read-only, not model-driven acceptance)
+succeeded against the shared server.
 
 Windows sometimes denied the runner's window activation after hours without user input
 (a 200 s foreground lock was suspected but not established). Giving input at the machine
-let the run pass. Treat a denial as a Windows condition to diagnose, not a KMM result.
+let the run pass; a run after 205 s of idle still failed, and the denials also happened
+on the primary monitor, so they are not a multi-monitor result. The secondary-monitor
+scenarios below were therefore run with a separate script instead of `--window-position`.
+Treat a denial as a Windows condition to diagnose, not a KMM result.
 
 ### Real multi-monitor hardware
 
@@ -111,8 +116,8 @@ whose origin is `-1080,0`, driven over stdio by ad hoc scripts that are not comm
 - A secondary monitor right of, above or below the primary; three or more monitors;
   changing layout or scale while running.
 - Forced activation denial, protected or unavailable capture, focus loss during
-  pressure, cancellation after pressure, physical Ctrl+Alt+F9, and Ctrl+C with queued
-  desktop input.
+  pressure, cancellation after pressure, physical Ctrl+Alt+F9, Ctrl+C over stdio in a
+  terminal, and Ctrl+C with queued desktop input.
 - Address-bar autocomplete and search-versus-URL behavior in other browser versions or
   locales; IME text entry; cancellation while typing and focus loss between key presses
   on a real browser; `select_tab` with three or more tabs; typed text much longer than
