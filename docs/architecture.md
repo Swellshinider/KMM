@@ -38,4 +38,4 @@ focus. Calibration is keyed on the content geometry including its monitor rectan
 
 See [HTTP lifecycle](setup.md#lifecycle-differences-from-stdio),
 [coordinate checks](browser.md#coordinates-and-checks), and
-[validation](development.md#validation) for operational details.
+[validation](development.md#validation-status) for operational details.

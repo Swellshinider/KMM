@@ -31,7 +31,7 @@ monitors use different scales.
 
 Moves were checked on a 125% primary with a 100% portrait secondary on its left;
 other layouts (secondaries on other sides, three or more monitors) are untested, as
-listed in the [specification](agents/specification.md#4-support-two-or-more-monitors). On macOS
+listed in the [specification](agents/multi-monitor.md). On macOS
 and Linux, `desktop` is the main display at `(0, 0)` and multi-monitor control is
 unsupported: Enigo 0.6.1 on macOS mixes display dimensions in physical pixels with
 cursor positions in points (wrong on scaled/Retina displays), and on Linux/X11 it

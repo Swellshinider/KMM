@@ -1,6 +1,6 @@
 # Windows desktop and browser interaction
 
-[Documentation index](../README.md#documentation) · [Pending work](agents/specification.md#pending-deliveries)
+[Documentation index](../README.md#documentation) · [Specification](agents/specification.md)
 
 The optional browser mode observes Chrome/Edge over the Chrome DevTools Protocol
 (CDP), then moves and clicks with the existing Enigo OS backend. It does not use
@@ -327,7 +327,7 @@ over HTTP, with fresh disposable profiles per transport. These include all six n
 window/capture scenarios per transport and the required click `window_id`. PNG
 dimensions, crop mapping, covered-target pixels, and unchanged capture focus were
 checked by the runner; a saved full fixture screenshot was inspected visually.
-See the [current validation evidence](development.md#windows-desktop-delivery-2026-10-25)
+See the [current validation evidence](development.md#scripted-desktop-trials)
 for the exact command, report locations, desktop-only startup checks, and remaining
 manual acceptance work.
 
@@ -337,7 +337,7 @@ also failed to reach a disposable debugging endpoint within the runner deadline,
 but its cause was not established. Edge desktop behavior remains unverified; no
 system configuration was changed to bypass the failure. Physical hotkey activation,
 125% page zoom, other Windows display scales, focus loss during pressure,
-forced activation denial, protected capture, secondary monitors on other sides or beyond two monitors (see the multi-monitor acceptance in the specification), and cancellation after pressure still need manual
+forced activation denial, protected capture, secondary monitors on other sides or beyond two monitors (see [multi-monitor](agents/multi-monitor.md)), and cancellation after pressure still need manual
 desktop checks. Coordinate refusal and shutdown paths have deterministic unit
 tests. macOS and Linux builds were not run locally; their existing CI jobs remain.
 
