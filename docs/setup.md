@@ -8,7 +8,7 @@ Install Rust stable and the platform prerequisites:
 
 - **Windows 10+:** the MSVC Rust toolchain and Microsoft C++ Build Tools with the
   MSVC linker and Windows SDK. Windows is the primary target and the only platform
-  with a manual desktop validation so far (see [Validation](development.md#validation)).
+  with manual desktop validation so far (see [Validation status](development.md#validation-status)).
 - **macOS (experimental):** Xcode Command Line Tools. Grant Accessibility permission
   to the application launching the server before launch. Automatic permission prompts
   are disabled in this server. Scaled/Retina displays are unsupported in v1;
@@ -173,7 +173,7 @@ Add a Streamable HTTP MCP server in Cindy's MCP settings with the URL
 `http://127.0.0.1:3789/mcp` (use the port you chose, and prefer `127.0.0.1` over
 `localhost`: only the IPv4 loopback address is bound). No headers, token, or API key
 are needed or checked. Registration was confirmed in Cindy's UI, but Cindy's model
-integration is only partly validated; see [Cindy results](development.md#cindy-results). If Cindy
+integration is only partly validated; see [Cindy results](development.md#cindy). If Cindy
 sends an `Origin` header (see below) the server refuses it.
 
 ### Security

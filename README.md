@@ -17,10 +17,10 @@ Smooth movement is not a guarantee of human origin or undetectable input.
   supported target. macOS and Linux/X11 remain experimental; Wayland is excluded.
 - Chrome or Edge with a disposable profile for the optional Windows browser tools.
 - Windows 10 version 1903+ and supported graphics hardware for window capture.
-- Node 24+ only for the browser evaluation runner.
 
 ### Installation
 
+KMM has no published release or package; it can only be installed from source.
 Build from the repository root:
 
 ```sh
@@ -65,14 +65,19 @@ Browser tabs, navigation, field entry and scrolling use the OS keyboard and whee
 and are described in the [browser guide](docs/browser.md#tabs-navigation-fields-and-scrolling).
 Multi-monitor behavior was validated on one two-monitor layout; other layouts remain
 untested. See the
-[specification and priorities](docs/agents/specification.md#pending-deliveries).
+[multi-monitor specification](docs/agents/multi-monitor.md).
+
+## Development
+
+See the [development guide](docs/development.md) for validation commands, evidence and
+manual checks, and [Contributing](docs/contributing.md) for the review and pull request
+workflow. Node 24+ is needed only for the browser evaluation runner.
 
 ## AI Coding Assistant
 
-Read the [current specification](docs/agents/specification.md),
+Follow [AGENTS.md](AGENTS.md). Read the [current specification](docs/agents/specification.md),
 [architecture](docs/architecture.md), and [development guide](docs/development.md)
-before changing behavior. This repository does not currently contain a committed
-`AGENTS.md`; follow the instructions supplied by the user and development host.
+before changing behavior.
 
 KMM is an MCP server, so an AI coding assistant tests it by acting as an MCP client:
 build it, start it over stdio or HTTP, and call its tools itself (directly, or through
@@ -86,14 +91,18 @@ what could not be run. See [Testing as an MCP client](docs/development.md#testin
 - [Mouse tools, coordinates, and limitations](docs/usage.md)
 - [Browser interaction and evaluation](docs/browser.md)
 - [Architecture](docs/architecture.md)
-- [Development, validation evidence, and contribution workflow](docs/development.md)
-- [Current specification, pending deliveries, and acceptance criteria](docs/agents/specification.md)
+- [Development, validation evidence, and manual checks](docs/development.md)
+- [Contributing and review workflow](docs/contributing.md)
+- [Specification index](docs/agents/specification.md), with
+  [Windows desktop](docs/agents/windows-desktop.md),
+  [multi-monitor](docs/agents/multi-monitor.md), and
+  [browser actions](docs/agents/browser-actions.md) deliverables
 
 ## Project policies
 
 Use trusted local MCP clients and disposable pages for desktop tests. Preserve
-privilege boundaries, cancellation, and uncertain-action reporting. Follow the
-[review workflow](docs/development.md#reviewing-changes).
+privilege boundaries, cancellation, and uncertain-action reporting. Follow
+[Contributing](docs/contributing.md).
 
 ## LICENSE
 
