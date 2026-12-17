@@ -1,15 +1,10 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    path::Path,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 use windows::{
     Graphics::{
         Capture::{
@@ -29,14 +24,12 @@ use windows::{
                 ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice},
+            Gdi::HMONITOR,
             Imaging::{
                 CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
                 IWICBitmapSource, IWICImagingFactory, WICBitmapEncoderNoCache,
                 WICBitmapInterpolationModeFant,
             },
-        },
-        Security::Cryptography::{
-            CRYPT_STRING, CRYPT_STRING_BASE64, CRYPT_STRING_NOCRLF, CryptBinaryToStringW,
         },
         System::{
             Com::{
@@ -54,14 +47,16 @@ use windows::{
     core::{Interface, factory, w},
 };
 
-use crate::desktop::{WindowInfo, WindowTarget};
+use crate::{
+    cancel::CancelFlag,
+    desktop::{MonitorInfo, MonitorList, WindowInfo, WindowTarget},
+};
 
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PNG_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_EDGE: u32 = 1600;
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PNG_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Region {
     pub x: u32,
@@ -70,11 +65,11 @@ pub(crate) struct Region {
     pub height: u32,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct CaptureMetadata {
-    pub window_id: String,
+    pub target: String,
+    pub output: String,
     pub captured_at_unix_ms: u64,
-    pub frame_system_relative_100ns: i64,
     pub desktop_x: i32,
     pub desktop_y: i32,
     pub crop: Region,
@@ -82,77 +77,21 @@ pub(crate) struct CaptureMetadata {
     pub source_height: u32,
     pub width: u32,
     pub height: u32,
-    pub monitor: String,
     pub dpi: u32,
     pub scale_x: f64,
     pub scale_y: f64,
 }
 
-pub(crate) struct CapturedWindow {
+pub(crate) struct CapturedImage {
     pub metadata: CaptureMetadata,
-    pub image_base64: String,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct CaptureService {
-    busy: Arc<AtomicBool>,
-}
-
-struct BusyGuard(Arc<AtomicBool>);
-
-impl Drop for BusyGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-impl CaptureService {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) async fn capture(
-        &self,
-        target: WindowTarget,
-        region: Option<Region>,
-        cancelled: CancellationToken,
-    ) -> Result<CapturedWindow, String> {
-        if cancelled.is_cancelled() {
-            return Err("Window capture cancelled".into());
-        }
-        self.busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "Window capture worker is busy")?;
-        let busy = BusyGuard(self.busy.clone());
-        let cancelled = cancelled.child_token();
-        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-        let deadline = Instant::now() + CAPTURE_TIMEOUT;
-        let stopped = cancelled.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _busy = busy;
-            capture(&target, region, &stopped, deadline)
-        });
-        tokio::select! {
-            result = task => result.map_err(|_| "Window capture worker failed")?,
-            () = cancelled.cancelled() => Err("Window capture cancelled".into()),
-            () = tokio::time::sleep_until(deadline.into()) => Err("Window capture timed out".into()),
-        }
-    }
+    pub png_bytes: Vec<u8>,
 }
 
 struct Apartment;
 
 impl Apartment {
     fn new() -> Result<Self, String> {
-        // SAFETY: initialize this blocking worker's COM apartment; Drop balances this call.
+        // SAFETY: initialize this thread's COM apartment; Drop balances this call.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
             .map_err(|_| "Cannot initialize the capture apartment")?;
         Ok(Self)
@@ -175,7 +114,7 @@ impl DpiGuard {
         use windows_sys::Win32::UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
         };
-        // SAFETY: change only this worker thread and preserve its previous context for Drop.
+        // SAFETY: change only this thread's DPI context and restore it in Drop.
         let previous =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if previous.is_null() {
@@ -187,7 +126,7 @@ impl DpiGuard {
 
 impl Drop for DpiGuard {
     fn drop(&mut self) {
-        // SAFETY: restore the same thread's context before returning it to Tokio's blocking pool.
+        // SAFETY: restore the same thread's context.
         unsafe {
             windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
         }
@@ -208,11 +147,11 @@ impl Drop for CaptureGuard {
     }
 }
 
-fn check(cancelled: &CancellationToken, deadline: Instant) -> Result<(), String> {
-    if cancelled.is_cancelled() {
-        Err("Window capture cancelled".into())
+fn check(cancel: &CancelFlag, deadline: Instant) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        Err("Capture cancelled".into())
     } else if Instant::now() >= deadline {
-        Err("Window capture timed out".into())
+        Err("Capture timed out".into())
     } else {
         Ok(())
     }
@@ -226,15 +165,19 @@ fn frame_result(
         // windows-core 0.61 represents the documented empty-pool null as Err(S_OK).
         Err(error) if error.code().0 == 0 => Ok(None),
         Err(error) => Err(format!(
-            "Window capture frame is unavailable (HRESULT 0x{:08X})",
+            "Capture frame is unavailable (HRESULT 0x{:08X})",
             error.code().0 as u32
         )),
     }
 }
 
-fn validate_region(width: u32, height: u32, region: Option<Region>) -> Result<Region, String> {
+pub(crate) fn validate_region(
+    width: u32,
+    height: u32,
+    region: Option<Region>,
+) -> Result<Region, String> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_SOURCE_BYTES / 4 {
-        return Err("Window capture source exceeds the 64 MiB limit or is empty".into());
+        return Err("Capture source exceeds size limit or is empty".into());
     }
     let region = region.unwrap_or(Region {
         x: 0,
@@ -247,19 +190,24 @@ fn validate_region(width: u32, height: u32, region: Option<Region>) -> Result<Re
         || u64::from(region.x) + u64::from(region.width) > u64::from(width)
         || u64::from(region.y) + u64::from(region.height) > u64::from(height)
     {
-        return Err("Capture region must be a nonempty rectangle inside the window".into());
+        return Err("Capture crop must be a nonempty rectangle inside the target".into());
     }
     Ok(region)
 }
 
-fn output_size(region: Region) -> (u32, u32) {
+/// Computes output dimensions. `max_edge: None` preserves 1:1 native pixels.
+pub(crate) fn output_size(region: Region, max_edge: Option<u32>) -> (u32, u32) {
+    let Some(limit) = max_edge else {
+        return (region.width, region.height);
+    };
+    let limit = limit.max(1);
     let edge = region.width.max(region.height);
-    if edge <= MAX_EDGE {
+    if edge <= limit {
         (region.width, region.height)
     } else {
         (
-            (u64::from(region.width) * u64::from(MAX_EDGE) / u64::from(edge)).max(1) as u32,
-            (u64::from(region.height) * u64::from(MAX_EDGE) / u64::from(edge)).max(1) as u32,
+            (u64::from(region.width) * u64::from(limit) / u64::from(edge)).max(1) as u32,
+            (u64::from(region.height) * u64::from(limit) / u64::from(edge)).max(1) as u32,
         )
     }
 }
@@ -268,33 +216,87 @@ fn unchanged(before: &WindowInfo, after: &WindowInfo) -> Result<(), String> {
     if after.minimized
         || !after.single_monitor
         || before.bounds != after.bounds
-        || before.monitor != after.monitor
+        || before.monitor_device != after.monitor_device
         || before.dpi != after.dpi
     {
-        Err("Window geometry changed during capture; request a new capture".into())
+        Err("Window geometry changed during capture; retry".into())
     } else {
         Ok(())
     }
 }
 
-fn capture(
+fn init_wgc_interop() -> Result<IGraphicsCaptureItemInterop, String> {
+    if !GraphicsCaptureSession::IsSupported().map_err(|_| "Windows capture is unavailable")? {
+        return Err("Windows Graphics Capture is unsupported on this device".into());
+    }
+    let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()
+        .map_err(|_| "Capture requires Windows 10 version 1903 or newer")?;
+    let mut module = HMODULE::default();
+    // shortcut: pin WGC until https://github.com/robmikh/Win32CaptureSample/issues/99 is fixed.
+    // SAFETY: the factory loaded this system module; pinning keeps pending callbacks executable.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN,
+            w!("GraphicsCapture.dll"),
+            &mut module,
+        )
+    }
+    .map_err(|_| "Cannot retain the Windows capture runtime safely")?;
+    Ok(interop)
+}
+
+pub(crate) fn capture_window_to_file(
     target: &WindowTarget,
+    monitors: &MonitorList,
+    output_path: &Path,
     region: Option<Region>,
-    cancelled: &CancellationToken,
-    deadline: Instant,
-) -> Result<CapturedWindow, String> {
-    check(cancelled, deadline)?;
+    max_edge: Option<u32>,
+    cancel: &CancelFlag,
+) -> Result<CaptureMetadata, String> {
+    let image = capture_window(target, monitors, output_path, region, max_edge, cancel)?;
+    write_png_file(output_path, &image.png_bytes)?;
+    Ok(image.metadata)
+}
+
+pub(crate) fn capture_monitor_to_file(
+    monitor: &MonitorInfo,
+    output_path: &Path,
+    region: Option<Region>,
+    max_edge: Option<u32>,
+    cancel: &CancelFlag,
+) -> Result<CaptureMetadata, String> {
+    let image = capture_monitor(monitor, output_path, region, max_edge, cancel)?;
+    write_png_file(output_path, &image.png_bytes)?;
+    Ok(image.metadata)
+}
+
+fn write_png_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes)
+        .map_err(|error| format!("Cannot write screenshot to '{}': {error}", path.display()))
+}
+
+fn capture_window(
+    target: &WindowTarget,
+    monitors: &MonitorList,
+    output_path: &Path,
+    region: Option<Region>,
+    max_edge: Option<u32>,
+    cancel: &CancelFlag,
+) -> Result<CapturedImage, String> {
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
+    check(cancel, deadline)?;
     let _dpi = DpiGuard::new()?;
     let _apartment = Apartment::new()?;
     target.verify()?;
-    let before = target.snapshot()?;
+    let before = target.snapshot(monitors)?;
     if before.minimized || !before.single_monitor {
         return Err("Capture requires a non-minimized window wholly on one display".into());
     }
     let region = validate_region(before.bounds.width, before.bounds.height, region)?;
-    let (width, height) = output_size(region);
-    // SAFETY: this only reads the selected top-level window's capture-exclusion flags.
+    let (width, height) = output_size(region, max_edge);
+
     let mut affinity = 0;
+    // SAFETY: reads the selected top-level window's capture-exclusion flags.
     if unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity(
             target.hwnd as _,
@@ -305,29 +307,117 @@ fn capture(
     {
         return Err("Window content is protected from capture".into());
     }
-    if !GraphicsCaptureSession::IsSupported().map_err(|_| "Window capture is unavailable")? {
-        return Err("Windows Graphics Capture is unsupported on this device".into());
-    }
-    let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()
-        .map_err(|_| "Window capture requires Windows 10 version 1903 or newer")?;
-    let mut module = HMODULE::default();
-    // shortcut: pin WGC until https://github.com/robmikh/Win32CaptureSample/issues/99 is fixed.
-    // SAFETY: the factory loaded this system module; pinning keeps its pending callbacks executable.
-    unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_PIN,
-            w!("GraphicsCapture.dll"),
-            &mut module,
-        )
-    }
-    .map_err(|_| "Cannot retain the Windows capture runtime safely")?;
-    // SAFETY: identity was revalidated; CreateForWindow borrows the HWND.
+
+    let interop = init_wgc_interop()?;
+    // SAFETY: identity was verified; CreateForWindow borrows the HWND.
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(target.hwnd as _)) }
         .map_err(|_| "Cannot capture this window; capture may be restricted")?;
     let size = item.Size().map_err(|_| "Cannot read capture dimensions")?;
     if size.Width != before.bounds.width as i32 || size.Height != before.bounds.height as i32 {
         return Err("Capture dimensions do not match physical window bounds".into());
     }
+
+    let (pixels, captured_at) =
+        grab_item_pixels(&item, size, region, cancel, deadline, || target.verify())?;
+    unchanged(&before, &target.snapshot(monitors)?)?;
+    check(cancel, deadline)?;
+    let png_bytes = encode_png(&pixels, region, width, height)?;
+    check(cancel, deadline)?;
+    target.verify()?;
+    unchanged(&before, &target.snapshot(monitors)?)?;
+
+    Ok(CapturedImage {
+        metadata: CaptureMetadata {
+            target: format!("app:{}", target.id),
+            output: output_path.display().to_string(),
+            captured_at_unix_ms: captured_at,
+            desktop_x: before
+                .bounds
+                .x
+                .checked_add(region.x as i32)
+                .ok_or("Capture coordinate overflow")?,
+            desktop_y: before
+                .bounds
+                .y
+                .checked_add(region.y as i32)
+                .ok_or("Capture coordinate overflow")?,
+            crop: region,
+            source_width: before.bounds.width,
+            source_height: before.bounds.height,
+            width,
+            height,
+            dpi: before.dpi,
+            scale_x: f64::from(region.width) / f64::from(width),
+            scale_y: f64::from(region.height) / f64::from(height),
+        },
+        png_bytes,
+    })
+}
+
+fn capture_monitor(
+    monitor: &MonitorInfo,
+    output_path: &Path,
+    region: Option<Region>,
+    max_edge: Option<u32>,
+    cancel: &CancelFlag,
+) -> Result<CapturedImage, String> {
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
+    check(cancel, deadline)?;
+    let _dpi = DpiGuard::new()?;
+    let _apartment = Apartment::new()?;
+    let region = validate_region(monitor.bounds.width, monitor.bounds.height, region)?;
+    let (width, height) = output_size(region, max_edge);
+
+    let interop = init_wgc_interop()?;
+    // SAFETY: `hmonitor` comes from EnumDisplayMonitors; CreateForMonitor borrows it.
+    let item: GraphicsCaptureItem =
+        unsafe { interop.CreateForMonitor(HMONITOR(monitor.hmonitor as _)) }
+            .map_err(|_| "Cannot capture this monitor")?;
+    let size = item.Size().map_err(|_| "Cannot read capture dimensions")?;
+    if size.Width != monitor.bounds.width as i32 || size.Height != monitor.bounds.height as i32 {
+        return Err("Monitor capture dimensions do not match monitor bounds".into());
+    }
+
+    let (pixels, captured_at) = grab_item_pixels(&item, size, region, cancel, deadline, || Ok(()))?;
+    check(cancel, deadline)?;
+    let png_bytes = encode_png(&pixels, region, width, height)?;
+
+    Ok(CapturedImage {
+        metadata: CaptureMetadata {
+            target: format!("monitor:{}", monitor.id),
+            output: output_path.display().to_string(),
+            captured_at_unix_ms: captured_at,
+            desktop_x: monitor
+                .bounds
+                .x
+                .checked_add(region.x as i32)
+                .ok_or("Capture coordinate overflow")?,
+            desktop_y: monitor
+                .bounds
+                .y
+                .checked_add(region.y as i32)
+                .ok_or("Capture coordinate overflow")?,
+            crop: region,
+            source_width: monitor.bounds.width,
+            source_height: monitor.bounds.height,
+            width,
+            height,
+            dpi: monitor.dpi,
+            scale_x: f64::from(region.width) / f64::from(width),
+            scale_y: f64::from(region.height) / f64::from(height),
+        },
+        png_bytes,
+    })
+}
+
+fn grab_item_pixels(
+    item: &GraphicsCaptureItem,
+    size: windows::Graphics::SizeInt32,
+    region: Region,
+    cancel: &CancelFlag,
+    deadline: Instant,
+    verify: impl Fn() -> Result<(), String>,
+) -> Result<(Vec<u8>, u64), String> {
     let (device, context, winrt_device) = device()?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &winrt_device,
@@ -335,7 +425,7 @@ fn capture(
         1,
         size,
     )
-    .map_err(|_| "Cannot create the window capture frame pool")?;
+    .map_err(|_| "Cannot create capture frame pool")?;
     let mut guard = CaptureGuard {
         pool,
         session: None,
@@ -343,25 +433,23 @@ fn capture(
     guard.session = Some(
         guard
             .pool
-            .CreateCaptureSession(&item)
-            .map_err(|_| "Cannot create the window capture session")?,
+            .CreateCaptureSession(item)
+            .map_err(|_| "Cannot create capture session")?,
     );
-    check(cancelled, deadline)?;
-    target.verify()?;
+    check(cancel, deadline)?;
+    verify()?;
     guard
         .session
         .as_ref()
         .unwrap()
         .StartCapture()
-        .map_err(|_| "Cannot start window capture")?;
+        .map_err(|_| "Cannot start capture")?;
     let frame = loop {
-        check(cancelled, deadline)?;
-        target.verify()?;
+        check(cancel, deadline)?;
+        verify()?;
         match frame_result(guard.pool.TryGetNextFrame())? {
             Some(frame) => break frame,
-            None => {
-                thread::sleep(Duration::from_millis(5));
-            }
+            None => thread::sleep(Duration::from_millis(5)),
         }
     };
     let result = (|| {
@@ -369,12 +457,8 @@ fn capture(
             .ContentSize()
             .map_err(|_| "Cannot read captured frame size")?;
         if frame_size != size {
-            return Err("Window resized during capture; request a new capture".into());
+            return Err("Target resized during capture; retry".into());
         }
-        let timestamp = frame
-            .SystemRelativeTime()
-            .map_err(|_| "Cannot read capture frame time")?
-            .Duration;
         let captured_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "Cannot read capture clock")?
@@ -386,40 +470,8 @@ fn capture(
         // SAFETY: the capture surface exposes the requested COM texture interface.
         let texture: ID3D11Texture2D =
             unsafe { access.GetInterface() }.map_err(|_| "Cannot read capture texture")?;
-        let pixels = read_pixels(&device, &context, &texture, region, cancelled, deadline)?;
-        unchanged(&before, &target.snapshot()?)?;
-        check(cancelled, deadline)?;
-        let image_base64 = encode_png(&pixels, region, width, height)?;
-        check(cancelled, deadline)?;
-        target.verify()?;
-        unchanged(&before, &target.snapshot()?)?;
-        Ok(CapturedWindow {
-            metadata: CaptureMetadata {
-                window_id: target.window_id.clone(),
-                captured_at_unix_ms: captured_at,
-                frame_system_relative_100ns: timestamp,
-                desktop_x: before
-                    .bounds
-                    .x
-                    .checked_add(region.x as i32)
-                    .ok_or("Capture coordinate overflow")?,
-                desktop_y: before
-                    .bounds
-                    .y
-                    .checked_add(region.y as i32)
-                    .ok_or("Capture coordinate overflow")?,
-                crop: region,
-                source_width: before.bounds.width,
-                source_height: before.bounds.height,
-                width,
-                height,
-                monitor: before.monitor,
-                dpi: before.dpi,
-                scale_x: f64::from(region.width) / f64::from(width),
-                scale_y: f64::from(region.height) / f64::from(height),
-            },
-            image_base64,
-        })
+        let pixels = read_pixels(&device, &context, &texture, region, cancel, deadline)?;
+        Ok((pixels, captured_at))
     })();
     let _ = frame.Close();
     drop(frame);
@@ -428,7 +480,7 @@ fn capture(
 
 fn device() -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice), String> {
     let (mut device, mut context) = (None, None);
-    // SAFETY: output slots are valid and remain owned by this capture thread.
+    // SAFETY: output slots are valid and remain owned by this thread.
     unsafe {
         D3D11CreateDevice(
             None,
@@ -442,23 +494,23 @@ fn device() -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice), Stri
             Some(&mut context),
         )
     }
-    .map_err(|_| "Cannot create the capture graphics device")?;
+    .map_err(|_| "Cannot create capture graphics device")?;
     let device = device.ok_or("Capture graphics device is missing")?;
     let context = context.ok_or("Capture graphics context is missing")?;
     let threading: ID3D11Multithread = context
         .cast()
-        .map_err(|_| "Cannot protect the shared capture graphics context")?;
-    // SAFETY: WGC's internal worker and this thread share the device's immediate context.
+        .map_err(|_| "Cannot protect capture graphics context")?;
+    // SAFETY: WGC's internal worker and this thread share the immediate context.
     unsafe {
         let _ = threading.SetMultithreadProtected(true);
     }
     let dxgi: IDXGIDevice = device
         .cast()
-        .map_err(|_| "Cannot access the capture graphics device")?;
+        .map_err(|_| "Cannot access capture graphics device")?;
     // SAFETY: the DXGI device is valid and owned for the lifetime of the returned WinRT interface.
     let winrt = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
         .and_then(|device| device.cast())
-        .map_err(|_| "Cannot create the WinRT capture device")?;
+        .map_err(|_| "Cannot create WinRT capture device")?;
     Ok((device, context, winrt))
 }
 
@@ -467,7 +519,7 @@ fn read_pixels(
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
     region: Region,
-    cancelled: &CancellationToken,
+    cancel: &CancelFlag,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -481,9 +533,9 @@ fn read_pixels(
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
     desc.MiscFlags = 0;
     let mut staging = None;
-    // SAFETY: the staging descriptor matches the source and requests CPU readback only.
+    // SAFETY: staging descriptor matches source and requests CPU readback only.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
-        .map_err(|_| "Cannot allocate the capture readback texture")?;
+        .map_err(|_| "Cannot allocate capture readback texture")?;
     let staging = staging.ok_or("Capture readback texture is missing")?;
     // SAFETY: source and destination have matching dimensions and format.
     unsafe {
@@ -491,7 +543,7 @@ fn read_pixels(
     }
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     loop {
-        check(cancelled, deadline)?;
+        check(cancel, deadline)?;
         // SAFETY: mapping is nonblocking; mapped receives a read-only CPU address on success.
         match unsafe {
             context.Map(
@@ -516,10 +568,10 @@ fn read_pixels(
         let row_bytes = region.width as usize * 4;
         let mut pixels = vec![0u8; row_bytes * region.height as usize];
         for row in 0..region.height as usize {
-            check(cancelled, deadline)?;
+            check(cancel, deadline)?;
             let offset =
                 (region.y as usize + row) * mapped.RowPitch as usize + region.x as usize * 4;
-            // SAFETY: the region is inside the mapped texture and each row respects its reported pitch.
+            // SAFETY: region is inside the mapped texture and each row respects its pitch.
             let source = unsafe {
                 std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(offset), row_bytes)
             };
@@ -527,17 +579,17 @@ fn read_pixels(
         }
         Ok(pixels)
     })();
-    // SAFETY: this thread successfully mapped staging subresource zero above.
+    // SAFETY: balances the successful Map call above.
     unsafe {
         context.Unmap(&staging, 0);
     }
     result
 }
 
-fn encode_png(pixels: &[u8], region: Region, width: u32, height: u32) -> Result<String, String> {
-    // SAFETY: COM is initialized on this worker; all objects are owned until encoding completes.
+fn encode_png(pixels: &[u8], region: Region, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    // SAFETY: COM is initialized on this thread; all objects are owned until encoding completes.
     let result = unsafe {
-        (|| -> windows::core::Result<String> {
+        (|| -> windows::core::Result<Vec<u8>> {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let bitmap = factory.CreateBitmapFromMemory(
@@ -577,7 +629,7 @@ fn encode_png(pixels: &[u8], region: Region, width: u32, height: u32) -> Result<
             if stat.cbSize > MAX_PNG_BYTES {
                 return Err(windows::core::Error::new(
                     windows::core::HRESULT(0x800700DF_u32 as i32),
-                    "PNG exceeds the 2 MiB limit; request a smaller region",
+                    "PNG exceeds the 32 MiB limit",
                 ));
             }
             let mut png = vec![0; stat.cbSize as usize];
@@ -592,29 +644,14 @@ fn encode_png(pixels: &[u8], region: Region, width: u32, height: u32) -> Result<
                     "PNG stream read was incomplete",
                 ));
             }
-            let flags = CRYPT_STRING(CRYPT_STRING_BASE64.0 | CRYPT_STRING_NOCRLF);
-            let mut length = 0;
-            CryptBinaryToStringW(&png, flags, None, &mut length).ok()?;
-            let mut base64 = vec![0u16; length as usize];
-            CryptBinaryToStringW(
-                &png,
-                flags,
-                Some(windows::core::PWSTR(base64.as_mut_ptr())),
-                &mut length,
-            )
-            .ok()?;
-            let end = base64
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(length as usize);
-            Ok(String::from_utf16_lossy(&base64[..end]))
+            Ok(png)
         })()
     };
     result.map_err(|error| {
         if error.code() == windows::core::HRESULT(0x800700DF_u32 as i32) {
-            "PNG exceeds the 2 MiB limit; request a smaller region".into()
+            "PNG exceeds the 32 MiB limit; use --crop or --max-size".into()
         } else {
-            "Cannot encode the captured image".into()
+            "Cannot encode captured image".into()
         }
     })
 }

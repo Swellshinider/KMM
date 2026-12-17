@@ -1,0 +1,435 @@
+use enigo::Button;
+use serde::{Deserialize, Serialize};
+
+use crate::input::{
+    MAX_CHAR_DELAY_MS, MAX_HOLD_MS, MAX_SCROLL_STEPS, MAX_TYPE_CHARS, parse_key_combo,
+};
+
+pub(crate) const MAX_DELAY_MS: u64 = 60_000;
+pub(crate) const MAX_WAIT_MS: u64 = 60_000;
+pub(crate) const MIN_MOVE_DURATION_MS: u64 = 100;
+pub(crate) const MAX_MOVE_DURATION_MS: u64 = 5_000;
+
+/// Normalizes and validates a hexadecimal window handle (e.g. `1a04f2` or `0x1A04F2` -> `1a04f2`).
+pub(crate) fn normalize_app_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() || hex.len() > 16 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid app id '{raw}': expected hex handle (e.g. 1a04f2)"
+        ));
+    }
+    let value = usize::from_str_radix(hex, 16)
+        .map_err(|_| format!("Invalid app id '{raw}': expected hex handle (e.g. 1a04f2)"))?;
+    if value == 0 {
+        return Err("App id must be non-zero".into());
+    }
+    Ok(format!("{value:x}"))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl From<MouseButton> for Button {
+    fn from(value: MouseButton) -> Self {
+        match value {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CropSpec {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+impl From<CropSpec> for crate::capture::Region {
+    fn from(c: CropSpec) -> Self {
+        Self {
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutomationFile {
+    pub delay_ms: Option<u64>,
+    pub automations: Vec<AutomationBlock>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutomationBlock {
+    pub monitor: Option<u32>,
+    pub app: Option<String>,
+    pub abs: Option<bool>,
+    pub delay_ms: Option<u64>,
+    pub actions: Vec<ActionSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum ActionSpec {
+    Focus {
+        value: String,
+    },
+    Move {
+        value: [i32; 2],
+        duration_ms: Option<u64>,
+        monitor: Option<u32>,
+        app: Option<String>,
+        abs: Option<bool>,
+    },
+    Click {
+        value: Option<[i32; 2]>,
+        button: Option<MouseButton>,
+        monitor: Option<u32>,
+        app: Option<String>,
+        abs: Option<bool>,
+    },
+    DoubleClick {
+        value: Option<[i32; 2]>,
+        button: Option<MouseButton>,
+        monitor: Option<u32>,
+        app: Option<String>,
+        abs: Option<bool>,
+    },
+    MoveClick {
+        value: [i32; 2],
+        button: Option<MouseButton>,
+        duration_ms: Option<u64>,
+        delay_ms: Option<u64>,
+        monitor: Option<u32>,
+        app: Option<String>,
+        abs: Option<bool>,
+    },
+    Hold {
+        value: u64,
+        at: Option<[i32; 2]>,
+        button: Option<MouseButton>,
+        monitor: Option<u32>,
+        app: Option<String>,
+        abs: Option<bool>,
+    },
+    Drag {
+        from: [i32; 2],
+        to: [i32; 2],
+        button: Option<MouseButton>,
+        duration_ms: Option<u64>,
+        monitor: Option<u32>,
+        app: Option<String>,
+        abs: Option<bool>,
+    },
+    ScrollUp {
+        value: u32,
+    },
+    ScrollDown {
+        value: u32,
+    },
+    Type {
+        value: String,
+        delay_ms: Option<u64>,
+    },
+    Key {
+        value: String,
+    },
+    Wait {
+        value: u64,
+    },
+    Screenshot {
+        output: String,
+        app: Option<String>,
+        monitor: Option<u32>,
+        crop: Option<CropSpec>,
+        max_size: Option<u32>,
+    },
+}
+
+impl ActionSpec {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Focus { .. } => "focus",
+            Self::Move { .. } => "move",
+            Self::Click { .. } => "click",
+            Self::DoubleClick { .. } => "double-click",
+            Self::MoveClick { .. } => "move-click",
+            Self::Hold { .. } => "hold",
+            Self::Drag { .. } => "drag",
+            Self::ScrollUp { .. } => "scroll-up",
+            Self::ScrollDown { .. } => "scroll-down",
+            Self::Type { .. } => "type",
+            Self::Key { .. } => "key",
+            Self::Wait { .. } => "wait",
+            Self::Screenshot { .. } => "screenshot",
+        }
+    }
+}
+
+pub(crate) fn parse_and_validate(raw: &str) -> Result<AutomationFile, String> {
+    let file: AutomationFile =
+        serde_json::from_str(raw).map_err(|error| format!("Invalid automation JSON: {error}"))?;
+    validate_file(&file)?;
+    Ok(file)
+}
+
+fn validate_target_fields(
+    monitor: Option<u32>,
+    app: Option<&str>,
+    abs: Option<bool>,
+    context: &str,
+) -> Result<(), String> {
+    let abs_on = abs.unwrap_or(false);
+    let count = usize::from(monitor.is_some()) + usize::from(app.is_some()) + usize::from(abs_on);
+    if count > 1 {
+        return Err(format!(
+            "{context}: specify at most one of 'monitor', 'app', or 'abs: true'"
+        ));
+    }
+    if let Some(id) = monitor
+        && id == 0
+    {
+        return Err(format!("{context}: monitor id must be >= 1"));
+    }
+    if let Some(app_id) = app {
+        normalize_app_id(app_id).map_err(|e| format!("{context}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_duration(duration_ms: Option<u64>, context: &str) -> Result<(), String> {
+    if let Some(ms) = duration_ms
+        && !(MIN_MOVE_DURATION_MS..=MAX_MOVE_DURATION_MS).contains(&ms)
+    {
+        return Err(format!(
+            "{context}: duration_ms must be between {MIN_MOVE_DURATION_MS} and {MAX_MOVE_DURATION_MS}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_delay(delay_ms: Option<u64>, context: &str) -> Result<(), String> {
+    if let Some(ms) = delay_ms
+        && ms > MAX_DELAY_MS
+    {
+        return Err(format!("{context}: delay_ms must be <= {MAX_DELAY_MS}"));
+    }
+    Ok(())
+}
+
+fn validate_file(file: &AutomationFile) -> Result<(), String> {
+    validate_delay(file.delay_ms, "file")?;
+    if file.automations.is_empty() {
+        return Err("Automation file must contain at least one entry in 'automations'".into());
+    }
+    for (b_idx, block) in file.automations.iter().enumerate() {
+        let b_ctx = format!("automation[{}]", b_idx + 1);
+        validate_target_fields(block.monitor, block.app.as_deref(), block.abs, &b_ctx)?;
+        validate_delay(block.delay_ms, &b_ctx)?;
+        if block.actions.is_empty() {
+            return Err(format!("{b_ctx}: 'actions' must not be empty"));
+        }
+        for (a_idx, action) in block.actions.iter().enumerate() {
+            let ctx = format!("{b_ctx}.action[{}] ({})", a_idx + 1, action.name());
+            match action {
+                ActionSpec::Focus { value } => {
+                    normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
+                }
+                ActionSpec::Move {
+                    duration_ms,
+                    monitor,
+                    app,
+                    abs,
+                    ..
+                } => {
+                    validate_target_fields(*monitor, app.as_deref(), *abs, &ctx)?;
+                    validate_duration(*duration_ms, &ctx)?;
+                }
+                ActionSpec::Click {
+                    monitor, app, abs, ..
+                }
+                | ActionSpec::DoubleClick {
+                    monitor, app, abs, ..
+                } => {
+                    validate_target_fields(*monitor, app.as_deref(), *abs, &ctx)?;
+                }
+                ActionSpec::MoveClick {
+                    duration_ms,
+                    delay_ms,
+                    monitor,
+                    app,
+                    abs,
+                    ..
+                } => {
+                    validate_target_fields(*monitor, app.as_deref(), *abs, &ctx)?;
+                    validate_duration(*duration_ms, &ctx)?;
+                    validate_delay(*delay_ms, &ctx)?;
+                }
+                ActionSpec::Hold {
+                    value,
+                    monitor,
+                    app,
+                    abs,
+                    ..
+                } => {
+                    validate_target_fields(*monitor, app.as_deref(), *abs, &ctx)?;
+                    if !(1..=MAX_HOLD_MS).contains(value) {
+                        return Err(format!(
+                            "{ctx}: hold duration must be between 1 and {MAX_HOLD_MS} ms"
+                        ));
+                    }
+                }
+                ActionSpec::Drag {
+                    duration_ms,
+                    monitor,
+                    app,
+                    abs,
+                    ..
+                } => {
+                    validate_target_fields(*monitor, app.as_deref(), *abs, &ctx)?;
+                    validate_duration(*duration_ms, &ctx)?;
+                }
+                ActionSpec::ScrollUp { value } | ActionSpec::ScrollDown { value } => {
+                    if *value == 0 || *value > MAX_SCROLL_STEPS as u32 {
+                        return Err(format!(
+                            "{ctx}: scroll steps must be between 1 and {MAX_SCROLL_STEPS}"
+                        ));
+                    }
+                }
+                ActionSpec::Type { value, delay_ms } => {
+                    if value.is_empty() {
+                        return Err(format!("{ctx}: text must not be empty"));
+                    }
+                    if value.chars().count() > MAX_TYPE_CHARS {
+                        return Err(format!("{ctx}: text exceeds {MAX_TYPE_CHARS} characters"));
+                    }
+                    if value.chars().any(char::is_control) {
+                        return Err(format!("{ctx}: text must not contain control characters"));
+                    }
+                    if let Some(ms) = delay_ms
+                        && *ms > MAX_CHAR_DELAY_MS
+                    {
+                        return Err(format!(
+                            "{ctx}: char delay_ms must be <= {MAX_CHAR_DELAY_MS}"
+                        ));
+                    }
+                }
+                ActionSpec::Key { value } => {
+                    parse_key_combo(value).map_err(|e| format!("{ctx}: {e}"))?;
+                }
+                ActionSpec::Wait { value } => {
+                    if *value > MAX_WAIT_MS {
+                        return Err(format!("{ctx}: wait must be <= {MAX_WAIT_MS} ms"));
+                    }
+                }
+                ActionSpec::Screenshot {
+                    output,
+                    app,
+                    monitor,
+                    crop,
+                    max_size,
+                } => {
+                    if output.trim().is_empty() {
+                        return Err(format!("{ctx}: 'output' path must not be empty"));
+                    }
+                    if app.is_some() && monitor.is_some() {
+                        return Err(format!("{ctx}: specify at most one of 'app' or 'monitor'"));
+                    }
+                    if let Some(id) = monitor
+                        && *id == 0
+                    {
+                        return Err(format!("{ctx}: monitor id must be >= 1"));
+                    }
+                    if let Some(app_id) = app {
+                        normalize_app_id(app_id).map_err(|e| format!("{ctx}: {e}"))?;
+                    }
+                    if let Some(c) = crop
+                        && (c.width == 0 || c.height == 0)
+                    {
+                        return Err(format!("{ctx}: crop width and height must be > 0"));
+                    }
+                    if let Some(limit) = max_size
+                        && *limit == 0
+                    {
+                        return Err(format!("{ctx}: max_size must be > 0"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_multi_block_automation() {
+        let json = r#"{
+            "delay_ms": 120,
+            "automations": [
+                {
+                    "monitor": 1,
+                    "actions": [
+                        { "type": "focus", "value": "0x1A04F2" },
+                        { "type": "move-click", "value": [123, 456], "button": "right" },
+                        { "type": "type", "value": "Hello, World!" },
+                        { "type": "key", "value": "ctrl+enter" },
+                        { "type": "wait", "value": 250 }
+                    ]
+                },
+                {
+                    "app": "1a04f2",
+                    "actions": [
+                        { "type": "scroll-down", "value": 3 },
+                        { "type": "hold", "value": 500 },
+                        { "type": "drag", "from": [10, 20], "to": [100, 200] },
+                        { "type": "screenshot", "output": "after.png" }
+                    ]
+                }
+            ]
+        }"#;
+        let file = parse_and_validate(json).unwrap();
+        assert_eq!(file.automations.len(), 2);
+        assert_eq!(file.automations[0].actions.len(), 5);
+        assert_eq!(file.automations[1].actions.len(), 4);
+    }
+
+    #[test]
+    fn rejects_invalid_schemas_before_execution() {
+        for bad in [
+            r#"{ "automations": [] }"#,
+            r#"{ "automations": [{ "actions": [] }] }"#,
+            r#"{ "automations": [{ "monitor": 1, "app": "1a04f2", "actions": [{ "type": "wait", "value": 10 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "focus", "value": "not-hex" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "scroll-down", "value": 0 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "scroll-down", "value": 101 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "type", "value": "line1\nline2" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "key", "value": "ctrl+nope" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "hold", "value": 0 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "wait", "value": 10, "unknown": 1 }] }] }"#,
+        ] {
+            assert!(parse_and_validate(bad).is_err(), "{bad} should fail");
+        }
+    }
+}
