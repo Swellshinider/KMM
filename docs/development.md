@@ -17,8 +17,8 @@ cargo build --release --locked
 
 Default automated tests use `FakeMouse` and `FakeBackend` and require no desktop.
 Binary integration tests in `tests/cli.rs` exercise the compiled `kmm` executable
-(`--help`, `actions`, invalid argument exit codes, `wait`, and invalid JSON validation
-via file and stdin `-`).
+(`--help`, `actions`, invalid argument exit codes, `wait`, `config`, `clean`, and
+invalid JSON validation via file and stdin `-`).
 
 When changing Windows desktop discovery, focus, screenshots, or input behavior,
 validate the release binary `target/release/kmm.exe` against a disposable test

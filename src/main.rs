@@ -11,6 +11,7 @@ mod native;
 mod output;
 mod runner;
 mod schema;
+mod screenshots;
 #[cfg(windows)]
 mod system_mouse;
 mod typing;
@@ -24,11 +25,12 @@ use clap::Parser;
 
 use crate::{
     cancel::CancelFlag,
-    cli::{Cli, Command},
+    cli::{Cli, Command, ConfigCommand},
     input::{InputEngine, system_mouse},
     output::OutputMode,
     runner::{RunError, Runner, Target},
     schema::{ActionSpec, parse_and_validate},
+    screenshots::{CleanMode, ConfigUpdate, RetentionPolicy},
 };
 
 const EXIT_OK: u8 = 0;
@@ -180,34 +182,22 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             output: output_path,
             crop,
             max_size,
+            no_cleanup,
         } => {
             #[cfg(windows)]
             {
                 let monitors = desktop::list_monitors().map_err(|e| plain_err(e, cancel))?;
-                let meta = match (app_id, monitor) {
+                let (target_slug, app_target, mon_target) = match (app_id, monitor) {
                     (Some(id), None) => {
                         let target =
                             desktop::resolve_window(&id).map_err(|e| plain_err(e, cancel))?;
-                        capture::capture_window_to_file(
-                            &target,
-                            &monitors,
-                            &output_path,
-                            crop.map(Into::into),
-                            max_size,
-                            cancel,
-                        )
-                        .map_err(|e| plain_err(e, cancel))?
+                        let slug = format!("app-{}", target.id);
+                        (slug, Some(target), None)
                     }
                     (None, Some(mon_id)) => {
                         let mon = monitors.by_id(mon_id).map_err(|e| plain_err(e, cancel))?;
-                        capture::capture_monitor_to_file(
-                            mon,
-                            &output_path,
-                            crop.map(Into::into),
-                            max_size,
-                            cancel,
-                        )
-                        .map_err(|e| plain_err(e, cancel))?
+                        let slug = format!("mon-{}", mon.id);
+                        (slug, None, Some(mon))
                     }
                     (None, None) => {
                         return Err(plain_err(
@@ -222,17 +212,122 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                         ));
                     }
                 };
-                output::format_screenshot(&meta, mode).map_err(|e| plain_err(e, cancel))
+
+                let (resolved_path, managed_cfg) = match output_path {
+                    Some(explicit) => (explicit, None),
+                    None => {
+                        let cfg = screenshots::load_effective_config()
+                            .map_err(|e| plain_err(e, cancel))?;
+                        let path = screenshots::allocate_managed_path(&cfg.dir, &target_slug)
+                            .map_err(|e| plain_err(e, cancel))?;
+                        (path, Some(cfg))
+                    }
+                };
+
+                let meta = if let Some(target) = app_target {
+                    capture::capture_window_to_file(
+                        &target,
+                        &monitors,
+                        &resolved_path,
+                        crop.map(Into::into),
+                        max_size,
+                        cancel,
+                    )
+                    .map_err(|e| plain_err(e, cancel))?
+                } else {
+                    let mon = mon_target.expect("monitor target validated above");
+                    capture::capture_monitor_to_file(
+                        mon,
+                        &resolved_path,
+                        crop.map(Into::into),
+                        max_size,
+                        cancel,
+                    )
+                    .map_err(|e| plain_err(e, cancel))?
+                };
+
+                let pruned = if let Some(cfg) = managed_cfg
+                    && !no_cleanup
+                {
+                    let (removed, warnings) = screenshots::auto_prune_best_effort(
+                        &cfg.dir,
+                        cfg.policy,
+                        &resolved_path,
+                        cancel,
+                    );
+                    for warning in warnings {
+                        eprintln!("WARN: {warning}");
+                    }
+                    Some(removed)
+                } else {
+                    None
+                };
+
+                output::format_screenshot(&meta, pruned, mode).map_err(|e| plain_err(e, cancel))
             }
             #[cfg(not(windows))]
             {
-                let _ = (app_id, monitor, output_path, crop, max_size);
+                let _ = (app_id, monitor, output_path, crop, max_size, no_cleanup);
                 Err(plain_err(
                     "screenshot currently requires Windows".into(),
                     cancel,
                 ))
             }
         }
+
+        Command::Clean {
+            all,
+            policy,
+            older_than,
+            keep,
+            max_size,
+            dry_run,
+        } => {
+            let cfg = screenshots::load_effective_config().map_err(|e| plain_err(e, cancel))?;
+            let clean_mode = if policy {
+                CleanMode::Policy(cfg.policy)
+            } else if older_than.is_some() || keep.is_some() || max_size.is_some() {
+                CleanMode::Policy(RetentionPolicy {
+                    max_age_secs: older_than,
+                    max_files: keep,
+                    max_bytes: max_size,
+                })
+            } else {
+                let _ = all;
+                CleanMode::All
+            };
+            let report = screenshots::clean_managed_dir(&cfg.dir, clean_mode, dry_run, cancel)
+                .map_err(|e| plain_err(e, cancel))?;
+            output::format_clean(&report, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
+            ConfigCommand::Show => {
+                let cfg = screenshots::load_effective_config().map_err(|e| plain_err(e, cancel))?;
+                let usage = screenshots::managed_dir_usage(&cfg.dir, cancel)
+                    .map_err(|e| plain_err(e, cancel))?;
+                output::format_config_show(&cfg, &usage, mode).map_err(|e| plain_err(e, cancel))
+            }
+            ConfigCommand::Set {
+                max_age,
+                max_files,
+                max_size,
+                dir,
+            } => {
+                let cfg = screenshots::update_config(&ConfigUpdate {
+                    dir,
+                    max_age_secs: max_age,
+                    max_files,
+                    max_bytes: max_size,
+                })
+                .map_err(|e| plain_err(e, cancel))?;
+                output::format_config_updated(&cfg, mode).map_err(|e| plain_err(e, cancel))
+            }
+            ConfigCommand::Reset => {
+                let cfg = screenshots::reset_config().map_err(|e| plain_err(e, cancel))?;
+                output::format_config_reset(&cfg, mode).map_err(|e| plain_err(e, cancel))
+            }
+        },
 
         Command::Cursor { target } => {
             let runner = make_runner(cancel)?;

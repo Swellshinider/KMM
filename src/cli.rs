@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 
 use crate::{
     runner::Target,
     schema::{CropSpec, ExecutionMode, MouseButton, normalize_app_id},
+    screenshots::{
+        DirSetting, LimitSetting, parse_dir_setting, parse_duration_secs, parse_max_age_setting,
+        parse_max_files_setting, parse_max_size_setting, parse_size_bytes,
+    },
 };
 
 #[derive(Debug, Parser)]
@@ -184,9 +188,9 @@ pub(crate) enum Command {
         #[arg(long, value_parser = parse_positive_u32, conflicts_with = "app_id")]
         monitor: Option<u32>,
 
-        /// Output PNG file path
+        /// Output PNG file path (omit to save in KMM's managed screenshot directory)
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
 
         /// Optional crop rectangle x,y,width,height
         #[arg(long, value_parser = parse_crop)]
@@ -195,6 +199,43 @@ pub(crate) enum Command {
         /// Optional maximum edge in pixels (default: 1:1 native)
         #[arg(long, value_parser = parse_positive_u32)]
         max_size: Option<u32>,
+
+        /// Skip opportunistic auto-prune when saving to the managed directory
+        #[arg(long, conflicts_with = "output")]
+        no_cleanup: bool,
+    },
+
+    /// Clean KMM-managed screenshots (default: remove all managed screenshots)
+    Clean {
+        /// Remove all KMM-managed screenshots (default when no filter flags are given)
+        #[arg(long, conflicts_with_all = ["policy", "older_than", "keep", "max_size"])]
+        all: bool,
+
+        /// Apply the configured retention policy without capturing a screenshot
+        #[arg(long, conflicts_with_all = ["all", "older_than", "keep", "max_size"])]
+        policy: bool,
+
+        /// Remove managed screenshots older than duration (e.g. 30m, 24h, 7d)
+        #[arg(long, value_parser = parse_duration_secs)]
+        older_than: Option<u64>,
+
+        /// Keep at most N newest managed screenshots
+        #[arg(long)]
+        keep: Option<usize>,
+
+        /// Keep total managed screenshot size at or below limit (e.g. 50MB, 200MiB)
+        #[arg(long, value_parser = parse_size_bytes)]
+        max_size: Option<u64>,
+
+        /// Preview what would be deleted without removing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// View or configure KMM screenshot retention settings
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
     },
 
     /// Print current cursor coordinates
@@ -382,6 +423,35 @@ pub(crate) enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Show effective screenshot retention settings and sources
+    Show,
+
+    /// Persist screenshot retention settings (use 'off' to disable a limit)
+    #[command(group = ArgGroup::new("setting").required(true).multiple(true))]
+    Set {
+        /// Maximum screenshot age before auto-prune (e.g. 30m, 24h, 7d, or 'off')
+        #[arg(long, group = "setting", value_parser = parse_max_age_setting)]
+        max_age: Option<LimitSetting<u64>>,
+
+        /// Maximum number of managed screenshots to keep (e.g. 50, or 'off')
+        #[arg(long, group = "setting", value_parser = parse_max_files_setting)]
+        max_files: Option<LimitSetting<usize>>,
+
+        /// Maximum total size of managed screenshots (e.g. 200MiB, 1GB, or 'off')
+        #[arg(long, group = "setting", value_parser = parse_max_size_setting)]
+        max_size: Option<LimitSetting<u64>>,
+
+        /// Managed screenshot directory path, or 'default'
+        #[arg(long, group = "setting", value_parser = parse_dir_setting)]
+        dir: Option<DirSetting>,
+    },
+
+    /// Reset saved configuration to built-in defaults
+    Reset,
+}
+
 impl Command {
     /// `--mode` given on the command line, for the commands that accept it.
     pub(crate) fn cli_mode(&self) -> Option<ExecutionMode> {
@@ -415,6 +485,7 @@ JSON schema example:
 
 Modes (on file, block, or action): \"mode\":\"human\" (default) | \"mode\":\"instant\"
 Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
+Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune
 Action types: focus, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
 
 #[cfg(test)]
@@ -454,17 +525,93 @@ mod tests {
             Command::Screenshot {
                 app_id: Some(_),
                 monitor: None,
+                output: Some(_),
+                no_cleanup: false,
                 ..
             }
         ));
         assert!(matches!(
-            parse(&["screenshot", "--monitor", "2", "-o", "m.png"])
-                .unwrap()
-                .command,
+            parse(&["screenshot", "--monitor", "2"]).unwrap().command,
             Command::Screenshot {
                 app_id: None,
                 monitor: Some(2),
+                output: None,
+                no_cleanup: false,
                 ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["screenshot", "--monitor", "1", "--no-cleanup"])
+                .unwrap()
+                .command,
+            Command::Screenshot {
+                output: None,
+                no_cleanup: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["clean"]).unwrap().command,
+            Command::Clean {
+                all: false,
+                policy: false,
+                older_than: None,
+                keep: None,
+                max_size: None,
+                dry_run: false,
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "clean",
+                "--older-than",
+                "30m",
+                "--keep",
+                "10",
+                "--max-size",
+                "50MB",
+                "--dry-run"
+            ])
+            .unwrap()
+            .command,
+            Command::Clean {
+                older_than: Some(1_800),
+                keep: Some(10),
+                max_size: Some(50_000_000),
+                dry_run: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["config"]).unwrap().command,
+            Command::Config { action: None }
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "set",
+                "--max-age",
+                "off",
+                "--max-files",
+                "20",
+                "--max-size",
+                "100MiB"
+            ])
+            .unwrap()
+            .command,
+            Command::Config {
+                action: Some(ConfigCommand::Set {
+                    max_age: Some(LimitSetting::Off),
+                    max_files: Some(LimitSetting::Value(20)),
+                    max_size: Some(LimitSetting::Value(104_857_600)),
+                    dir: None,
+                })
+            }
+        ));
+        assert!(matches!(
+            parse(&["config", "reset"]).unwrap().command,
+            Command::Config {
+                action: Some(ConfigCommand::Reset)
             }
         ));
         assert!(matches!(
@@ -530,6 +677,22 @@ mod tests {
             &["click", "--right", "--middle"],
             &["click", "10,20,30"],
             &["screenshot", "1a04f2", "--monitor", "1", "-o", "a.png"],
+            &[
+                "screenshot",
+                "--monitor",
+                "1",
+                "-o",
+                "a.png",
+                "--no-cleanup",
+            ],
+            &["clean", "--all", "--keep", "5"],
+            &["clean", "--policy", "--older-than", "1h"],
+            &["clean", "--all", "--policy"],
+            &["clean", "--older-than", "10"],
+            &["config", "set"],
+            &["config", "set", "--max-files", "0"],
+            &["config", "set", "--max-age", "0s"],
+            &["config", "set", "--max-size", "0B"],
             &["monitors", "--verbose", "--json"],
             &["scroll-up", "0"],
             &["type", "x", "--mode", "turbo"],
