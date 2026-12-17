@@ -114,6 +114,15 @@ pub(crate) fn format_monitors(list: &MonitorList, mode: OutputMode) -> Result<St
 }
 
 #[cfg(windows)]
+fn format_app_position(w: &WindowInfo) -> String {
+    if w.minimized {
+        "minimized".into()
+    } else {
+        format!("{},{}", w.rel_x, w.rel_y)
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn format_apps(
     windows: &[WindowInfo],
     filtered_monitor: Option<u32>,
@@ -128,24 +137,23 @@ pub(crate) fn format_apps(
                 String::from("Id|Monitor|Name|Position|Size")
             };
             for w in windows {
+                let pos = format_app_position(w);
                 if filtered_monitor.is_some() {
                     out.push_str(&format!(
-                        "\n{}|{}|{},{}|{}x{}",
+                        "\n{}|{}|{}|{}x{}",
                         w.id,
                         sanitize_cell(&w.name),
-                        w.rel_x,
-                        w.rel_y,
+                        pos,
                         w.bounds.width,
                         w.bounds.height
                     ));
                 } else {
                     out.push_str(&format!(
-                        "\n{}|{}|{}|{},{}|{}x{}",
+                        "\n{}|{}|{}|{}|{}x{}",
                         w.id,
                         w.monitor_id,
                         sanitize_cell(&w.name),
-                        w.rel_x,
-                        w.rel_y,
+                        pos,
                         w.bounds.width,
                         w.bounds.height
                     ));
@@ -158,15 +166,15 @@ pub(crate) fn format_apps(
                 "Id|Monitor|Name|App|PID|Position|Virtual|Size|DPI|Minimized|Foreground",
             );
             for w in windows {
+                let pos = format_app_position(w);
                 out.push_str(&format!(
-                    "\n{}|{}|{}|{}|{}|{},{}|{},{}|{}x{}|{}|{}|{}",
+                    "\n{}|{}|{}|{}|{}|{}|{},{}|{}x{}|{}|{}|{}",
                     w.id,
                     w.monitor_id,
                     sanitize_cell(&w.name),
                     sanitize_cell(&w.application),
                     w.pid,
-                    w.rel_x,
-                    w.rel_y,
+                    pos,
                     w.bounds.x,
                     w.bounds.y,
                     w.bounds.width,
@@ -315,5 +323,35 @@ mod tests {
                 .unwrap()
                 .contains("\"virtual_x\":-1070")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn formats_minimized_apps_without_raw_sentinel_coordinates() {
+        let windows = vec![WindowInfo {
+            id: "309e4".into(),
+            name: "Scratch".into(),
+            title: "Scratch".into(),
+            application: "scratch.exe".into(),
+            pid: 99,
+            monitor_id: 1,
+            monitor_device: "DISPLAY1".into(),
+            bounds: crate::desktop::DesktopBounds {
+                x: -32000,
+                y: -32000,
+                width: 199,
+                height: 34,
+            },
+            rel_x: -32000,
+            rel_y: -32000,
+            dpi: 96,
+            minimized: true,
+            foreground: false,
+            single_monitor: false,
+            on_primary: true,
+        }];
+        let compact = format_apps(&windows, Some(1), OutputMode::Compact).unwrap();
+        assert!(compact.contains("309e4|Scratch|minimized|199x34"));
+        assert!(!compact.contains("-32000"));
     }
 }

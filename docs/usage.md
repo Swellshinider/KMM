@@ -39,7 +39,7 @@ kmm actions
 ```
 
 - `kmm monitors` sorts monitors deterministically (primary = `1`, then by `(x, y)`) and prints `Id|Name|Resolution|Refresh Rate`.
-- `kmm apps <monitor_id>` prints `Id|Name|Position|Size` with `Position` relative to that monitor. Omitting `<monitor_id>` lists all monitors with a `Monitor` column.
+- `kmm apps <monitor_id>` prints `Id|Name|Position|Size` with `Position` relative to that monitor (minimized windows show `minimized` instead of raw off-screen coordinates). Omitting `<monitor_id>` lists all monitors with a `Monitor` column.
 - `Id` is the window's lowercase hex `HWND` (e.g. `1a04f2`). Commands also accept `0x1A04F2`.
 
 ### Window Focus and Screenshots

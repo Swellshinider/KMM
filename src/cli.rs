@@ -334,7 +334,10 @@ pub(crate) enum Command {
     },
 
     /// Execute a batch JSON automation file (or '-' for stdin)
-    #[command(alias = "execute")]
+    #[command(
+        alias = "execute",
+        after_help = RUN_JSON_HELP
+    )]
     Run {
         /// Path to JSON file, or '-' to read from stdin
         file: String,
@@ -347,6 +350,23 @@ pub(crate) enum Command {
         delay: Option<u64>,
     },
 }
+
+const RUN_JSON_HELP: &str = "\
+JSON schema example:
+  {\"delay_ms\":100,\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
+    {\"type\":\"focus\",\"value\":\"1a04f2\"},
+    {\"type\":\"move-click\",\"value\":[123,456],\"button\":\"left\"},
+    {\"type\":\"type\",\"value\":\"Hello!\"},
+    {\"type\":\"key\",\"value\":\"enter\"},
+    {\"type\":\"wait\",\"value\":250},
+    {\"type\":\"scroll-down\",\"value\":3},
+    {\"type\":\"hold\",\"value\":500,\"button\":\"right\"},
+    {\"type\":\"drag\",\"from\":[10,20],\"to\":[300,400]},
+    {\"type\":\"screenshot\",\"output\":\"out.png\"}
+  ]}]}
+
+Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
+Action types: focus, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
 
 #[cfg(test)]
 mod tests {

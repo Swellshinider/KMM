@@ -22,6 +22,12 @@ fn help_and_actions_print_compact_output_and_succeed() {
     assert!(stdout.contains("move-click x,y"));
     assert!(stdout.contains("scroll-down steps"));
     assert!(stdout.contains("--abs"));
+
+    let run_help = kmm().args(["run", "--help"]).output().unwrap();
+    assert!(run_help.status.success());
+    let stdout = String::from_utf8_lossy(&run_help.stdout);
+    assert!(stdout.contains("automations"));
+    assert!(stdout.contains("move-click"));
 }
 
 #[test]
