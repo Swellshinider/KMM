@@ -183,7 +183,7 @@ pub(crate) enum ActionSpec {
         value: u64,
     },
     Screenshot {
-        output: String,
+        output: Option<String>,
         app: Option<String>,
         monitor: Option<u32>,
         crop: Option<CropSpec>,
@@ -394,7 +394,9 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
                     crop,
                     max_size,
                 } => {
-                    if output.trim().is_empty() {
+                    if let Some(path) = output
+                        && path.trim().is_empty()
+                    {
                         return Err(format!("{ctx}: 'output' path must not be empty"));
                     }
                     if app.is_some() && monitor.is_some() {
@@ -452,7 +454,8 @@ mod tests {
                         { "type": "scroll-down", "value": 3 },
                         { "type": "hold", "value": 500 },
                         { "type": "drag", "from": [10, 20], "to": [100, 200] },
-                        { "type": "screenshot", "output": "after.png" }
+                        { "type": "screenshot", "output": "after.png" },
+                        { "type": "screenshot" }
                     ]
                 }
             ]
@@ -470,7 +473,7 @@ mod tests {
         );
         assert_eq!(file.automations.len(), 2);
         assert_eq!(file.automations[0].actions.len(), 5);
-        assert_eq!(file.automations[1].actions.len(), 4);
+        assert_eq!(file.automations[1].actions.len(), 5);
     }
 
     #[test]
@@ -488,6 +491,7 @@ mod tests {
             r#"{ "automations": [{ "actions": [{ "type": "wait", "value": 10, "unknown": 1 }] }] }"#,
             r#"{ "mode": "turbo", "automations": [{ "actions": [{ "type": "wait", "value": 10 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "type", "value": "hi", "mode": "fast" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "screenshot", "output": "   " }] }] }"#,
         ] {
             assert!(parse_and_validate(bad).is_err(), "{bad} should fail");
         }

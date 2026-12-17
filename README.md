@@ -36,7 +36,9 @@ cargo install --path . --locked
 
 Remove the installed binary (`cargo uninstall kernel-mouse-move`) or delete the
 built `target/release/kmm` executable. There is no background service or startup
-task.
+task. Optionally run `kmm clean` and `kmm config reset` (or remove the optional
+config file at `%LOCALAPPDATA%\kmm\config.json` / `~/.config/kmm/config.json`) to
+remove cached managed screenshots and saved retention settings.
 
 ## Usage
 
@@ -66,16 +68,25 @@ on the wrong window if windows open or reorder between commands.
 kmm focus 1a04f2
 # OK focused 1a04f2
 
-kmm screenshot 1a04f2 -o window.png
+kmm screenshot 1a04f2                    # saves to managed temp dir + auto-prunes old files
+# OK C:\Users\...\Temp\kmm\screenshots\kmm-1797545435123-app-1a04f2-4820-0.png 1280x720
+
+kmm screenshot 1a04f2 -o window.png      # explicit path (user-owned, never auto-pruned)
 # OK window.png 1280x720
 
 kmm screenshot --monitor 1 -o screen.png
 # OK screen.png 2560x1440
+
+kmm config                               # view retention defaults (1d, 50 files, 200MiB)
+kmm config set --max-age 2h --max-files 20 --max-size 100MiB
+kmm clean                                # remove all managed screenshots (supports --dry-run, --policy, --older-than, --keep, --max-size)
 ```
 
 Screenshots save at 1:1 native pixel resolution by default so image pixel
 coordinates map directly to `--app <id>` or `--monitor <id>` coordinates. Use
-`--crop x,y,w,h` or `--max-size <px>` when needed.
+`--crop x,y,w,h` or `--max-size <px>` when needed. Omit `-o` to let `kmm` store
+ephemeral screenshots in its managed temp directory and automatically prune old
+captures without a background daemon.
 
 ### Run single actions
 

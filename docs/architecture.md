@@ -3,9 +3,10 @@
 [Documentation index](../README.md#documentation)
 
 KMM is a single synchronous Rust CLI binary (`kmm`). There is no background
-server, network listener, or persistent session state. Desktop discovery,
-verified focus, and Windows Graphics Capture are Windows-only; core mouse and
-keyboard actions compile cross-platform.
+server, network listener, or persistent session state (only an optional local
+`config.json` for screenshot retention preferences). Desktop discovery,
+verified focus, and Windows Graphics Capture are Windows-only; core mouse,
+keyboard, screenshot retention/cleanup, and config commands compile cross-platform.
 
 | Module | Responsibility |
 | --- | --- |
@@ -21,6 +22,7 @@ keyboard actions compile cross-platform.
 | `src/native.rs` | Windows `ConsoleCtrlGuard` (`SetConsoleCtrlHandler`) and `HotkeyGuard` (`Ctrl+Alt+F9` emergency stop thread). |
 | `src/desktop.rs` | Windows per-monitor DPI-aware monitor enumeration (deterministic `1..N` IDs + refresh rate via `EnumDisplaySettingsW`), eligible window listing with stable lowercase hex `HWND` IDs and monitor-relative coordinates, and verified window focus. |
 | `src/capture.rs` | Windows Graphics Capture (`CreateForWindow` and `CreateForMonitor`) with WIC PNG encoding directly to file, native 1:1 resolution by default, optional `--crop` and `--max-size`. |
+| `src/screenshots.rs` | Cross-platform managed screenshot directory (`<temp>/kmm/screenshots`), strict `kmm-*.png` ownership guard, local retention config (`config.json` + env overrides), opportunistic auto-prune, and `kmm clean` / `kmm config` logic. |
 
 ## Key Invariants
 

@@ -633,30 +633,64 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 crop,
                 max_size,
             } => {
-                let path = Path::new(output);
-                let result = if let Some(app_id) = app {
-                    self.backend
-                        .screenshot_app(app_id, path, *crop, *max_size, cancel)?
-                } else if let Some(mon_id) = monitor {
-                    self.backend
-                        .screenshot_monitor(*mon_id, path, *crop, *max_size, cancel)?
+                enum ResolvedCaptureTarget<'a> {
+                    App(&'a str),
+                    Monitor(u32),
+                }
+                let capture_target = if let Some(app_id) = app.as_deref() {
+                    ResolvedCaptureTarget::App(app_id)
+                } else if let Some(mon_id) = *monitor {
+                    ResolvedCaptureTarget::Monitor(mon_id)
                 } else {
                     match base_target {
-                        Target::App(app_id) => self
-                            .backend
-                            .screenshot_app(app_id, path, *crop, *max_size, cancel)?,
-                        Target::Monitor(mon_id) => self
-                            .backend
-                            .screenshot_monitor(*mon_id, path, *crop, *max_size, cancel)?,
-                        Target::DefaultPrimary | Target::Abs => self
-                            .backend
-                            .screenshot_monitor(1, path, *crop, *max_size, cancel)?,
+                        Target::App(app_id) => ResolvedCaptureTarget::App(app_id.as_str()),
+                        Target::Monitor(mon_id) => ResolvedCaptureTarget::Monitor(*mon_id),
+                        Target::DefaultPrimary | Target::Abs => ResolvedCaptureTarget::Monitor(1),
                     }
                 };
+
+                let (path_buf, managed_cfg) = if let Some(explicit) = output {
+                    (std::path::PathBuf::from(explicit), None)
+                } else {
+                    let cfg = crate::screenshots::load_effective_config()?;
+                    let slug = match capture_target {
+                        ResolvedCaptureTarget::App(id) => format!("app-{id}"),
+                        ResolvedCaptureTarget::Monitor(id) => format!("mon-{id}"),
+                    };
+                    let allocated = crate::screenshots::allocate_managed_path(&cfg.dir, &slug)?;
+                    (allocated, Some(cfg))
+                };
+
+                let result = match capture_target {
+                    ResolvedCaptureTarget::App(app_id) => self
+                        .backend
+                        .screenshot_app(app_id, &path_buf, *crop, *max_size, cancel)?,
+                    ResolvedCaptureTarget::Monitor(mon_id) => self
+                        .backend
+                        .screenshot_monitor(mon_id, &path_buf, *crop, *max_size, cancel)?,
+                };
+
+                let pruned_suffix = if let Some(cfg) = managed_cfg
+                    && path_buf.exists()
+                {
+                    let (removed, warnings) =
+                        crate::screenshots::auto_prune_best_effort(&cfg.dir, cfg.policy, &path_buf);
+                    for warning in warnings {
+                        eprintln!("WARN: {warning}");
+                    }
+                    if removed > 0 {
+                        format!(" pruned={removed}")
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+
                 Ok((
                     format!("OK {} {}x{}", result.output, result.width, result.height),
                     format!(
-                        "screenshot {} {}x{} ({})",
+                        "screenshot {} {}x{} ({}){pruned_suffix}",
                         result.output, result.width, result.height, result.target
                     ),
                 ))

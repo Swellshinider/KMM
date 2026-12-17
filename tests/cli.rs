@@ -1,10 +1,25 @@
 use std::{
+    fs,
     io::Write,
+    path::PathBuf,
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn kmm() -> Command {
     Command::new(env!("CARGO_BIN_EXE_kmm"))
+}
+
+fn temp_test_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "kmm-cli-test-{label}-{}-{}",
+        std::process::id(),
+        TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[test]
@@ -14,6 +29,8 @@ fn help_and_actions_print_compact_output_and_succeed() {
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("monitors"));
     assert!(stdout.contains("screenshot"));
+    assert!(stdout.contains("clean"));
+    assert!(stdout.contains("config"));
     assert!(stdout.contains("run"));
 
     let actions = kmm().arg("actions").output().unwrap();
@@ -21,6 +38,8 @@ fn help_and_actions_print_compact_output_and_succeed() {
     let stdout = String::from_utf8_lossy(&actions.stdout);
     assert!(stdout.contains("move-click x,y"));
     assert!(stdout.contains("scroll-down steps"));
+    assert!(stdout.contains("clean [flags]"));
+    assert!(stdout.contains("config [show|set|reset]"));
     assert!(stdout.contains("--abs"));
     assert!(stdout.contains("--mode human|instant"));
 
@@ -42,6 +61,20 @@ fn invalid_cli_arguments_return_exit_code_2() {
         &["click", "10,20", "--monitor", "1", "--app", "1a04f2"],
         &["click", "--right", "--middle"],
         &["scroll-up", "0"],
+        &[
+            "screenshot",
+            "--monitor",
+            "1",
+            "-o",
+            "a.png",
+            "--no-cleanup",
+        ],
+        &["clean", "--all", "--keep", "2"],
+        &["clean", "--policy", "--older-than", "1h"],
+        &["config", "set"],
+        &["config", "set", "--max-files", "0"],
+        &["config", "set", "--max-age", "0s"],
+        &["config", "set", "--max-size", "0B"],
     ] {
         let out = kmm().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?} got {:?}", out.status);
@@ -94,4 +127,195 @@ fn run_rejects_invalid_json_from_stdin_and_missing_files_before_dispatch() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("scroll steps must be between 1 and 100"));
+}
+
+#[test]
+fn config_show_set_and_reset_persist_isolated_settings() {
+    let root = temp_test_dir("config");
+    let cfg_path = root.join("config.json");
+    let shots_dir = root.join("shots");
+
+    // Defaults
+    let out = kmm()
+        .args(["config", "--json"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"config_exists\":false"));
+    assert!(stdout.contains("\"max_age_secs\":86400"));
+    assert!(stdout.contains("\"max_files\":50"));
+    assert!(stdout.contains("\"dir_source\":\"env\""));
+
+    // Set age, count, and size
+    let out = kmm()
+        .args([
+            "config",
+            "set",
+            "--max-age",
+            "2h",
+            "--max-files",
+            "12",
+            "--max-size",
+            "50MiB",
+        ])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK config updated (max_age=2h, max_files=12, max_size=50MiB)"
+    );
+    assert!(cfg_path.exists());
+
+    // Disable only max-age, verify other values persist
+    let out = kmm()
+        .args(["config", "set", "--max-age", "off"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK config updated (max_age=off, max_files=12, max_size=50MiB)"
+    );
+
+    // Compact show table reflects config sources
+    let out = kmm()
+        .args(["config", "show"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Key|Value|Source"));
+    assert!(stdout.contains("max_age|off|config"));
+    assert!(stdout.contains("max_files|12|config"));
+    assert!(stdout.contains("max_size|50MiB|config"));
+
+    // Reset removes config file and restores defaults
+    let out = kmm()
+        .args(["config", "reset"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK config reset to defaults"
+    );
+    assert!(!cfg_path.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clean_respects_filters_dry_run_policy_and_never_deletes_unrelated_files() {
+    let root = temp_test_dir("clean");
+    let cfg_path = root.join("config.json");
+    let shots_dir = root.join("shots");
+    fs::create_dir_all(&shots_dir).unwrap();
+
+    let f1 = shots_dir.join("kmm-1000-mon-1-1-0.png");
+    let f2 = shots_dir.join("kmm-2000-mon-1-1-1.png");
+    let f3 = shots_dir.join("kmm-3000-mon-1-1-2.png");
+    let f4 = shots_dir.join("kmm-4000-mon-1-1-3.png");
+    let keep_unrelated = shots_dir.join("my-custom.png");
+    fs::write(&f1, vec![1u8; 1_024]).unwrap();
+    fs::write(&f2, vec![2u8; 1_024]).unwrap();
+    fs::write(&f3, vec![3u8; 1_024]).unwrap();
+    fs::write(&f4, vec![4u8; 1_024]).unwrap();
+    fs::write(&keep_unrelated, vec![9u8; 2_048]).unwrap();
+
+    // Dry run with --keep 2 reports 2 files without deleting anything
+    let out = kmm()
+        .args(["clean", "--keep", "2", "--dry-run"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK would clean 2 files (2KiB)"
+    );
+    assert!(f1.exists() && f2.exists() && f3.exists() && f4.exists());
+
+    // Apply configured policy (--policy) after configuring max_files=3
+    let set = kmm()
+        .args([
+            "config",
+            "set",
+            "--max-files",
+            "3",
+            "--max-age",
+            "off",
+            "--max-size",
+            "off",
+        ])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(set.status.success());
+
+    let out = kmm()
+        .args(["clean", "--policy"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK cleaned 1 file (1KiB)"
+    );
+
+    // Clean by size cap (--max-size 1KiB keeps at most 1 of the remaining 3 files)
+    let out = kmm()
+        .args(["clean", "--max-size", "1KiB", "--json"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"removed_files\":2"));
+    assert!(stdout.contains("\"remaining_files\":1"));
+
+    // Default `kmm clean` removes remaining managed screenshots, keeps unrelated file
+    let out = kmm()
+        .args(["clean"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK cleaned 1 file (1KiB)"
+    );
+    assert!(keep_unrelated.exists());
+
+    // Subsequent clean reports 0 files
+    let out = kmm()
+        .args(["clean"])
+        .env("KMM_CONFIG_PATH", &cfg_path)
+        .env("KMM_SCREENSHOT_DIR", &shots_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "OK cleaned 0 files"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

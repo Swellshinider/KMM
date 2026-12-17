@@ -18,3 +18,4 @@
 - Uses Windows Graphics Capture (`CreateForWindow` for apps, `CreateForMonitor` for monitors) and encodes PNG directly to disk via WIC.
 - Window captures work even when the window is covered, refuse minimized or multi-monitor-spanning windows, refuse capture-protected windows (`GetWindowDisplayAffinity`), and re-verify geometry stability before/after readback.
 - Output resolution is 1:1 native physical pixels by default so image pixel coordinates match `--app <id>` and `--monitor <id>` directly; `--crop` and `--max-size` remain opt-in.
+- Omitting `-o` writes a uniquely named `kmm-*.png` file in the managed screenshot directory (`<temp>/kmm/screenshots` by default) and runs best-effort opportunistic auto-prune based on configured age, count, and total size limits without ever deleting the newly captured file or any user-owned `-o` file.
