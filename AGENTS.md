@@ -13,19 +13,20 @@ Read the [README](README.md) and the relevant project documentation before chang
 
 KMM-specific rules:
 
-- KMM is an MCP server. Verify changes by acting as an MCP client yourself, as described in
-  [Testing as an MCP client](docs/development.md#testing-as-an-mcp-client); do not hand desktop
-  or MCP testing back to the user.
-- Run desktop trials only against disposable pages and windows. Never activate, cover, or close
+- KMM is a standalone CLI (`kmm`). Verify changes by running the built `kmm` binary directly
+  (automated tests + scripted desktop trials when desktop behavior changed); do not hand
+  verification back to the user.
+- Run desktop trials only against disposable windows. Never activate, cover, or close
   a personal application.
-- Never retry an uncertain action automatically; keep dispatch, receipt, and confirmed result
-  distinct. Preserve cancellation and the Ctrl+Alt+F9 emergency stop.
-- Report evidence separately as simulated, scripted desktop, or model-driven.
+- Never retry an uncertain action automatically; keep fail-fast reporting clear.
+  Preserve `Ctrl+C` cancellation, the `Ctrl+Alt+F9` emergency stop, and defensive button/key release.
+- Report evidence separately as automated (simulated), scripted desktop, or manual.
 
 ## Project context
 
 - [Specification index](docs/agents/specification.md): intent, accepted constraints, and deliverables.
 - [Architecture](docs/architecture.md)
+- [Usage and JSON schema](docs/usage.md)
 - [Development and validation](docs/development.md)
 - [Contributing](docs/contributing.md)
 

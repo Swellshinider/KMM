@@ -1,10 +1,9 @@
 use std::time::Duration;
 
-use schemars::JsonSchema;
 use serde::Serialize;
 
 /// Axis-aligned area in physical desktop pixels; the origin may be negative on multi-monitor setups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Rect {
     pub x: i32,
     pub y: i32,

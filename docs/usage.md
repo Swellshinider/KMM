@@ -1,71 +1,116 @@
-# Mouse tools and limitations
+# CLI Usage and JSON Schema
 
-[Documentation index](../README.md#documentation) · [Browser tools](browser.md)
+[Documentation index](../README.md#documentation)
 
-Movement uses smooth acceleration and deceleration. Short movements and display
-edges can limit curvature; this is not a guarantee of human or undetectable input.
+## Global Flags
 
-## Tools
+- `-v, --verbose` — Detailed output (resolved virtual coordinates, DPI, timing, per-step logs in `run`).
+- `--json` — Compact single-line JSON output (conflicts with `--verbose`).
+- `-h, --help` — Show help for `kmm` or any subcommand.
+- `-V, --version` — Show version.
 
-| Tool | Arguments | Structured result |
-| --- | --- | --- |
-| `get_mouse_position` | None | `{ "x": ..., "y": ..., "width": ..., "height": ..., "desktop": { "x": ..., "y": ..., "width": ..., "height": ... } }` |
-| `move_mouse` | Absolute integer `x`, `y`; optional integer `duration_ms` | Observed final position, in the same shape as `get_mouse_position` |
-| `click_mouse` | `button`: `left` (default), `right`, or `middle` | `{ "completed": true }` |
-| `scroll_mouse` | Integer `amount`: -100 through 100; `axis`: `vertical` (default) or `horizontal` | `{ "completed": true }` |
+## Exit Codes
 
-`completed: true` means the OS input call was accepted, not that the target
-application performed an action. A zero scroll amount performs no input.
-Positive scroll amounts mean down/right; negative amounts mean up/left, in wheel steps.
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Runtime, OS, target, or JSON validation error (`ERR: ...` on `stderr`) |
+| `2` | Invalid CLI arguments |
+| `130` | Cancelled by `Ctrl+C` or `Ctrl+Alt+F9` |
 
-On Windows, coordinates are physical pixels in the virtual desktop: `(0, 0)` is
-the primary display's top-left, and monitors left of or above it have negative
-coordinates. `width`/`height` are the primary display's size, kept for older clients;
-`desktop` is the rectangle containing every monitor. `move_mouse` accepts any point
-on a monitor, so a target inside `desktop` but in a gap between differently sized
-monitors is rejected. Windows moves use `SendInput` with `MOUSEEVENTF_VIRTUALDESK`
-(Enigo only reaches the primary display). The input thread is per-monitor DPI aware;
-use `list_monitors` (desktop mode) for each monitor's bounds, DPI, and scale.
-The final position is read back from the OS after every move, so check it when
-monitors use different scales.
+## Coordinate Targets
 
-Moves were checked on a 125% primary with a 100% portrait secondary on its left;
-other layouts (secondaries on other sides, three or more monitors) are untested, as
-listed in the [specification](agents/multi-monitor.md). On macOS
-and Linux, `desktop` is the main display at `(0, 0)` and multi-monitor control is
-unsupported: Enigo 0.6.1 on macOS mixes display dimensions in physical pixels with
-cursor positions in points (wrong on scaled/Retina displays), and on Linux/X11 it
-reads the first advertised display mode rather than the active one. Compare the
-position tool's width/height with your active desktop resolution before issuing
-input; configurations where they differ are unsupported.
-A cursor that is not on any monitor is reported by position queries, but every
-mutating tool rejects that starting position.
+All coordinate actions accept at most one target flag:
 
-Explicit durations must be 100–5000 ms, including moves to the current position.
-The default is `round(clamp(250 + Euclidean distance in pixels, 250, 1500))` ms.
-A valid move to the current position emits no movement. Curved paths stay within
-display bounds and schedule updates around 120 Hz; actual timing depends on the OS.
-Invalid arguments return errors before input is emitted.
+- *(default)* — Monitor `1` (the primary monitor), origin `(0, 0)` at its top-left corner.
+- `--monitor <id>` — Relative to monitor `<id>`'s top-left corner `(0, 0)`. Out-of-bounds coordinates are rejected without moving the cursor.
+- `--app <id>` — Relative to window `<id>`'s top-left corner `(0, 0)`. Matches 1:1 window screenshots. Minimized windows are refused until focused.
+- `--abs` — Raw physical virtual-desktop coordinates (may be negative on monitors left of or above the primary).
 
-## Control and limitations
+## Subcommands
 
-Mouse operations run sequentially on a dedicated input thread. One additional
-request can wait; further requests receive a busy error and should be retried
-after the active operation finishes.
+### Discovery
 
-MCP request cancellation stops remaining scheduled input for that request.
-Over stdio, disconnecting the client, stopping the server, or pressing Ctrl+C when
-launched in a terminal stops remaining scheduled input, including queued work on
-shutdown. HTTP lifecycle differs; see [Streamable HTTP](setup.md#streamable-http-local).
-Input already sent cannot be undone; cancellation is checked between motion updates
-and individual wheel steps. An OS input call already in progress must finish first.
-Moving the physical mouse is **not** a pause signal: stop the client/server to regain control.
+```sh
+kmm monitors
+kmm apps [monitor_id]     # alias: windows
+kmm cursor [--monitor <id> | --app <id> | --abs]
+kmm actions
+```
 
-Windows UIPI and privilege boundaries may prevent input into elevated applications.
-This project does not bypass them. There are no kernel drivers, protection/evasion
-guarantees, multi-monitor control on macOS and Linux, dragging, general keyboard input
-(only the browser tools type, and only into the bound browser window), remote or
-authenticated HTTP access, or HTTP transports other than loopback Streamable HTTP.
-Windows window discovery, activation, and screenshots are available through
-the optional [desktop tools](browser.md#desktop-window-tools).
+- `kmm monitors` sorts monitors deterministically (primary = `1`, then by `(x, y)`) and prints `Id|Name|Resolution|Refresh Rate`.
+- `kmm apps <monitor_id>` prints `Id|Name|Position|Size` with `Position` relative to that monitor. Omitting `<monitor_id>` lists all monitors with a `Monitor` column.
+- `Id` is the window's lowercase hex `HWND` (e.g. `1a04f2`). Commands also accept `0x1A04F2`.
 
+### Window Focus and Screenshots
+
+```sh
+kmm focus <app_id>
+kmm screenshot <app_id> -o <path.png> [--crop x,y,w,h] [--max-size <px>]
+kmm screenshot --monitor <id> -o <path.png> [--crop x,y,w,h] [--max-size <px>]
+```
+
+- `focus` restores minimized windows and verifies foreground activation within 2 seconds; Windows privilege or foreground-lock denials are reported as errors.
+- `screenshot` captures via Windows Graphics Capture (including covered windows without changing focus) and writes PNG at 1:1 native resolution by default.
+
+### Mouse, Keyboard, and Timing Actions
+
+```sh
+kmm move <x,y> [--monitor <id> | --app <id> | --abs] [--duration <ms>]
+kmm click [x,y] [--monitor <id> | --app <id> | --abs] [--right | --middle]
+kmm double-click [x,y] [--monitor <id> | --app <id> | --abs] [--right | --middle]
+kmm move-click <x,y> [--monitor <id> | --app <id> | --abs] [--right | --middle] [--duration <ms>] [--delay <ms>]
+kmm hold <ms> [x,y] [--monitor <id> | --app <id> | --abs] [--right | --middle]
+kmm drag <x1,y1> <x2,y2> [--monitor <id> | --app <id> | --abs] [--right | --middle] [--duration <ms>]
+kmm scroll-up <steps>
+kmm scroll-down <steps>
+kmm type <text> [--delay <ms>]
+kmm key <combo>
+kmm wait <ms>
+```
+
+Limits and notes:
+- `--duration`: `100..=5000` ms (default adapts to distance, `250..=1500` ms).
+- `hold`: `1..=30000` ms; button is always released on error or cancellation.
+- `scroll-up` / `scroll-down`: `1..=100` wheel steps (notches).
+- `type`: `1..=10000` characters, no control characters (`\n`, `\t`, etc.); use `key enter` or `key tab` for control keys.
+- `key`: supports modifiers (`ctrl`, `alt`, `shift`, `win`/`meta`) + named keys (`enter`, `tab`, `esc`, `space`, `backspace`, `delete`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `capslock`, `f1`–`f12`) or single ASCII letters/digits (`a`–`z`, `0`–`9`), e.g. `ctrl+shift+t`.
+
+## Batch JSON Execution (`kmm run`)
+
+```sh
+kmm run automation.json [--monitor <id> | --app <id> | --abs] [--delay <ms>]
+kmm run - [--delay <ms>]   # read JSON from stdin (alias: execute)
+```
+
+```json
+{
+  "delay_ms": 120,
+  "automations": [
+    {
+      "monitor": 1,
+      "delay_ms": 80,
+      "actions": [
+        { "type": "focus", "value": "1a04f2" },
+        { "type": "move-click", "value": [123, 456], "button": "left", "delay_ms": 50 },
+        { "type": "type", "value": "Hello, World!", "delay_ms": 15 },
+        { "type": "key", "value": "enter" },
+        { "type": "wait", "value": 300 },
+        { "type": "scroll-down", "value": 3 },
+        { "type": "hold", "value": 500, "button": "right" },
+        { "type": "drag", "from": [100, 100], "to": [400, 300] },
+        { "type": "screenshot", "output": "after.png" }
+      ]
+    }
+  ]
+}
+```
+
+Delay precedence between actions: `block.delay_ms` > `file.delay_ms` > CLI `--delay` > default (`50` ms).
+Target precedence per action: `action` (`monitor`/`app`/`abs`) > `block` > CLI target > default monitor `1`.
+Unknown JSON fields are rejected before any action runs.
+
+## Emergency Stop & Cancellation
+
+- Press `Ctrl+C` in the terminal or `Ctrl+Alt+F9` globally on Windows to abort any running movement, hold, drag, typing, or batch run immediately.
+- Held mouse buttons and modifier keys are released defensively before exiting with code `130`.

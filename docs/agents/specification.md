@@ -4,46 +4,30 @@
 
 ## Intent
 
-Provide an efficient local MCP interface for LLMs to observe a dedicated browser,
-act through OS input, and verify results. Structured observation is the primary
-path; smooth trajectories and browser `isTrusted` are not proof of human origin.
+Provide a fast, standalone, token-efficient local CLI (`kmm`) for agents and
+users to discover monitors and windows, capture 1:1 native PNG screenshots, and
+execute realistic OS input either as single commands or validated JSON batches —
+without running a centralized server.
 
-## Implemented scope
+## Implemented Scope
 
-- Four mouse tools over stdio and loopback HTTP: `get_mouse_position`, `move_mouse`,
-  `click_mouse`, `scroll_mouse`.
-- Opt-in Windows desktop tools (`--desktop`): `list_monitors`, `list_windows`,
-  `activate_window`, `move_window_to_primary`, `capture_window`.
-- Opt-in browser tools (`--browser-cdp-port`, includes the desktop tools):
-  `observe_browser`, `click_element`, `select_tab`, `navigate`, `fill_field`,
-  `scroll_element`.
-
-The browser is launched separately with a disposable profile. CDP observes; Enigo moves,
-clicks, types and scrolls. Calibration and element/document checks precede input, and a
-postcondition verifies each action. See [browser behavior](../browser.md) for the exact contract.
+- **Discovery**: `kmm monitors`, `kmm apps [monitor_id]` (alias `windows`), `kmm cursor`, `kmm actions`.
+- **Window & Capture (Windows)**: `kmm focus <app_id>`, `kmm screenshot <app_id> -o <path>`, `kmm screenshot --monitor <id> -o <path>` (native 1:1 default, optional `--crop` and `--max-size`).
+- **Actions**: `move`, `click`, `double-click`, `move-click`, `hold`, `drag`, `scroll-up`, `scroll-down`, `type`, `key`, `wait`.
+- **Batch execution**: `kmm run <file.json | ->` (alias `execute`) with upfront schema validation, configurable inter-action delays, and fail-fast reporting.
+- **Output modes**: compact `|`-delimited / short `OK` output by default, `--verbose` for debugging, `--json` for structured consumption.
 
 ## Deliverables
 
 | Deliverable | Status | Document |
 | --- | --- | --- |
-| Window discovery, activation, capture | Implemented | [windows-desktop.md](windows-desktop.md) |
-| Two or more monitors | Implemented; one real layout validated | [multi-monitor.md](multi-monitor.md) |
-| Tabs, navigation, field entry, scrolling | Implemented | [browser-actions.md](browser-actions.md) |
+| Windows desktop discovery, focus, capture | Implemented | [windows-desktop.md](windows-desktop.md) |
+| Multi-monitor virtual desktop & relative coords | Implemented | [multi-monitor.md](multi-monitor.md) |
 
-## Accepted constraints
+## Accepted Constraints
 
-- Keep the existing tools, transports, shared worker, cancellation, and emergency stop.
-- Desktop scope is Windows with dedicated Chrome/Edge profiles. Input, capture, and
-  browser actions work on any single monitor; windows spanning monitors are refused.
-- Do not guess focus or coordinates. Distinguish dispatch, receipt, and result;
-  do not automatically repeat uncertain actions.
-- Use screenshots selectively when structured observations are insufficient.
-- Preserve Windows privilege boundaries; window activation must report its actual
-  outcome and must not imply that elevation restrictions can always be overcome.
-
-## Open questions
-
-Real desktop checks still pending: Edge, focus/overlay behavior, hotkey activation,
-page zoom, mixed display scales, and cancellation after pressure. Each feature
-document lists its own remaining manual work; the combined list is in
-[what is not verified](../development.md#not-verified). Additional browser actions remain backlog items; their APIs are not settled.
+- Keep KMM strictly local and stateless: no MCP server, no HTTP listener, no background daemon.
+- Window IDs are stable lowercase hex `HWND` handles rather than volatile list indices.
+- Coordinate targets default to monitor `1`; `--monitor <id>` and `--app <id>` translate relative coordinates to virtual desktop coordinates; `--abs` accepts raw virtual desktop coordinates.
+- Scroll uses wheel steps (`1..=100`); pixel-based scroll is deferred until demanded.
+- Preserve Windows privilege boundaries, `Ctrl+C` and `Ctrl+Alt+F9` cancellation, defensive button/modifier release, and no automatic retry of uncertain actions.

@@ -37,9 +37,12 @@ impl Default for FakeState {
     }
 }
 
+pub(crate) type EventHook = Box<dyn FnMut(&Event) + Send>;
+
 pub(crate) struct FakeMouse {
     pub state: Arc<Mutex<FakeState>>,
     pub after_move: Option<Box<dyn FnMut() + Send>>,
+    pub after_event: Option<EventHook>,
 }
 
 impl FakeMouse {
@@ -49,16 +52,27 @@ impl FakeMouse {
             Self {
                 state: state.clone(),
                 after_move: None,
+                after_event: None,
             },
             state,
         )
     }
 
-    fn record(&self, event: Event) -> InputResult<()> {
-        let mut state = self.state.lock().unwrap();
-        state.events.push(event.clone());
-        if let Some(index) = state.failures.iter().position(|failure| *failure == event) {
-            state.failures.remove(index);
+    fn record(&mut self, event: Event) -> InputResult<()> {
+        let fail = {
+            let mut state = self.state.lock().unwrap();
+            state.events.push(event.clone());
+            if let Some(index) = state.failures.iter().position(|failure| *failure == event) {
+                state.failures.remove(index);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(cb) = &mut self.after_event {
+            cb(&event);
+        }
+        if fail {
             return Err(InputError::Simulate("fake input failure"));
         }
         Ok(())
@@ -126,52 +140,4 @@ impl Desktop for FakeMouse {
             .unwrap_or(Rect::at_origin(state.display.0, state.display.1));
         desktop.contains(point) && !state.gaps.iter().any(|gap| gap.contains(point))
     }
-}
-
-#[cfg(windows)]
-pub(crate) async fn assert_desktop_tools(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-) {
-    use rmcp::{model::CallToolRequestParams, serde_json::json};
-    let tools = client.list_all_tools().await.unwrap();
-    let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "activate_window",
-            "capture_window",
-            "click_mouse",
-            "get_mouse_position",
-            "list_monitors",
-            "list_windows",
-            "move_mouse",
-            "move_window_to_primary",
-            "scroll_mouse"
-        ]
-    );
-    assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
-    let result = client
-        .call_tool(CallToolRequestParams::new("list_windows"))
-        .await
-        .unwrap();
-    assert_eq!(result.structured_content, Some(json!({"windows":[]})));
-    for name in ["activate_window", "capture_window"] {
-        let result = client
-            .call_tool(
-                CallToolRequestParams::new(name)
-                    .with_arguments(json!({"window_id":"stale"}).as_object().unwrap().clone()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-    }
-    let result = client
-        .call_tool(
-            CallToolRequestParams::new("move_window_to_primary")
-                .with_arguments(json!({"window_id":"stale"}).as_object().unwrap().clone()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.is_error, Some(true));
 }

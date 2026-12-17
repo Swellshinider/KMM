@@ -1,29 +1,25 @@
-# Multi-monitor support
+# Multi-Monitor Coordinates
 
-[Specification index](specification.md) · [Documentation index](../../README.md#documentation)
+[Specification index](specification.md)
 
-Status: implemented and validated on one real two-monitor layout; other layouts are
-untested.
+## Virtual Desktop vs Target-Relative Coordinates
 
-- [x] Discover monitor bounds, work areas, primary identity, and per-monitor DPI
-  (`list_monitors`).
-- [x] Support virtual-desktop coordinates, including negative origins and mixed
-  scaling; distinguish image, CSS, and physical coordinates explicitly.
-- [x] Invalidate/recompute mappings after moving a window or changing display
-  topology, scale, or resolution; windows spanning monitors are refused.
+Windows virtual-desktop coordinates can be negative when a secondary monitor sits
+left of or above the primary monitor. To keep agent workflows simple and prevent
+off-by-monitor mistakes:
 
-Implemented behavior: `move_mouse` accepts any on-monitor virtual-desktop point;
-`get_mouse_position` adds the `desktop` rectangle; `list_windows` reports
-`single_monitor`/`on_primary`; capture and `click_element` require a window wholly on
-one monitor; browser calibration is keyed on the content geometry and its monitor
-rectangle. Automated tests cover negative origins, gaps, and spanning windows with
-simulated layouts. The acceptance below was run once on real hardware with a 125%
-primary and a 100% portrait secondary on its left (see
-[development validation](../development.md#real-multi-monitor-hardware)).
+- `--monitor <id>` (and the default when omitted, monitor `1`) accepts coordinates
+  relative to that monitor's top-left corner `(0, 0)`, validates `0 <= x < width`
+  and `0 <= y < height`, and adds `(monitor.bounds.x, monitor.bounds.y)`.
+- `--app <id>` accepts coordinates relative to the window's top-left corner `(0, 0)`,
+  validates `0 <= x < window.width` and `0 <= y < window.height`, and adds
+  `(window.bounds.x, window.bounds.y)`.
+- `--abs` accepts raw physical virtual-desktop coordinates directly (including negative values).
 
-Acceptance: test a secondary monitor on each side of the primary, mixed DPI, a
-cursor starting on the secondary, and a window moved between displays. Never reuse
-an invalid calibration or silently offset a target.
+## Exact Virtual-Desktop Mouse Dispatch
 
-Remaining manual work: secondaries on the right of, above or below the primary, three
-or more monitors, and runtime layout or scale changes.
+On Windows, [src/system_mouse.rs](../../src/system_mouse.rs) sends absolute mouse moves
+using `SendInput` with `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+and exact integer normalization so every physical pixel across all monitors round-trips
+without off-by-one drift. Points in dead gaps between monitors are rejected via
+`MonitorFromPoint(..., MONITOR_DEFAULTTONULL)` before moving.

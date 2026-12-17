@@ -1,139 +1,452 @@
-#[cfg(windows)]
-mod browser;
-#[cfg(windows)]
-mod browser_action;
+mod cancel;
 #[cfg(windows)]
 mod capture;
 mod cli;
 #[cfg(windows)]
 mod desktop;
-mod http;
 mod input;
 mod motion;
 #[cfg(windows)]
 mod native;
-mod server;
+mod output;
+mod runner;
+mod schema;
 #[cfg(windows)]
 mod system_mouse;
 
 #[cfg(test)]
 mod test_support;
 
-use std::{process::ExitCode, time::Duration};
+use std::{io::Read, process::ExitCode};
 
-use rmcp::{ServiceExt, transport::stdio};
-use tokio_util::sync::CancellationToken;
+use clap::Parser;
+
+use crate::{
+    cancel::CancelFlag,
+    cli::{Cli, Command},
+    input::{InputEngine, system_mouse},
+    output::OutputMode,
+    runner::{RunError, Runner, Target},
+    schema::{ActionSpec, parse_and_validate},
+};
+
+const EXIT_OK: u8 = 0;
+const EXIT_ERR: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_CANCELLED: u8 = 130;
 
 fn main() -> ExitCode {
-    let config = match cli::parse(std::env::args().skip(1)) {
-        Ok(cli::Config {
-            mode: cli::Mode::Help,
-            ..
-        }) => {
-            print!("{}", cli::USAGE);
-            return ExitCode::SUCCESS;
-        }
-        Ok(mode) => mode,
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
         Err(error) => {
-            eprintln!("{error}\n\n{}", cli::USAGE);
-            return ExitCode::from(2);
-        }
-    };
-    match start(config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn start(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(run(config));
-    // Tokio's blocking stdin read cannot be cancelled; do not wait for it after input stops.
-    runtime.shutdown_timeout(Duration::from_millis(100));
-    result
-}
-
-async fn run(config: cli::Config) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(windows))]
-    debug_assert!(config.browser_cdp_port.is_none() && !config.desktop);
-    let listener = match config.mode {
-        cli::Mode::Http { port } => Some(
-            http::bind(port)
-                .await
-                .map_err(|error| format!("Cannot listen on 127.0.0.1:{port}: {error}"))?,
-        ),
-        _ => None,
-    };
-    let (mouse, worker) = input::MouseClient::spawn(input::system_mouse)?;
-    #[cfg(windows)]
-    let (_hotkey, desktop, browser) = {
-        let hotkey = config
-            .desktop
-            .then(|| native::HotkeyGuard::start(worker.shutdown_token()))
-            .transpose()?;
-        let desktop = config
-            .desktop
-            .then(desktop::DesktopService::new)
-            .transpose()?;
-        let browser = match config.browser_cdp_port {
-            Some(port) => Some(browser_action::BrowserService::new(
-                browser::BrowserClient::connect(port).await?,
-                desktop
-                    .clone()
-                    .ok_or("Desktop service is required for browser tools")?,
-            )),
-            None => None,
-        };
-        if config.desktop {
-            eprintln!("Desktop tools enabled. Ctrl+Alt+F9 stops all input until restart.");
-        }
-        (hotkey, desktop, browser)
-    };
-    if let Some(listener) = listener {
-        eprintln!(
-            "Streamable HTTP MCP endpoint: http://{}/mcp",
-            listener.local_addr()?
-        );
-        let stop = CancellationToken::new();
-        #[cfg(windows)]
-        let serve = async {
-            if desktop.is_some() {
-                http::serve_with_desktop(listener, mouse, stop.clone(), desktop, browser).await
+            let code = if error.exit_code() == 0 {
+                EXIT_OK
             } else {
-                http::serve(listener, mouse, stop.clone()).await
+                EXIT_USAGE
+            };
+            let _ = error.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    let mode = OutputMode::from_flags(cli.verbose, cli.json);
+    let cancel = CancelFlag::new();
+
+    #[cfg(windows)]
+    let _ctrl_guard = native::ConsoleCtrlGuard::install(cancel.clone());
+
+    match dispatch(cli.command, mode, &cancel) {
+        Ok(text) => {
+            if !text.is_empty() {
+                println!("{text}");
             }
-        };
-        #[cfg(not(windows))]
-        let serve = http::serve(listener, mouse, stop.clone());
-        let mut server = std::pin::pin!(serve);
-        tokio::select! {
-            result = &mut server => { result?; }
-            result = tokio::signal::ctrl_c() => {
-                result?;
-                worker.shutdown_token().cancel();
-                stop.cancel();
-                let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("ERR: {}", err.message);
+            ExitCode::from(if err.cancelled || cancel.is_cancelled() {
+                EXIT_CANCELLED
+            } else {
+                EXIT_ERR
+            })
+        }
+    }
+}
+
+fn plain_err(message: String, cancel: &CancelFlag) -> RunError {
+    RunError {
+        message,
+        cancelled: cancel.is_cancelled(),
+    }
+}
+
+#[cfg(windows)]
+type DefaultRunner = Runner<input::SystemMouse, runner::WindowsBackend>;
+#[cfg(not(windows))]
+type DefaultRunner = Runner<input::SystemMouse, runner::UnsupportedBackend>;
+
+fn make_runner(cancel: &CancelFlag) -> Result<DefaultRunner, RunError> {
+    let mouse = system_mouse().map_err(|e| plain_err(e, cancel))?;
+    let engine = InputEngine::new(mouse);
+    #[cfg(windows)]
+    let runner = Runner::new(engine, runner::WindowsBackend);
+    #[cfg(not(windows))]
+    let runner = Runner::new(engine, runner::UnsupportedBackend);
+    Ok(runner)
+}
+
+#[cfg(windows)]
+fn start_emergency_hotkey(cancel: &CancelFlag) -> Option<native::HotkeyGuard> {
+    match native::HotkeyGuard::start(cancel.clone()) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            // Do not fail a short CLI command if another KMM/tool holds the hotkey,
+            // but warn on stderr so the user knows Ctrl+Alt+F9 is unavailable.
+            eprintln!("WARN: {err}");
+            None
+        }
+    }
+}
+
+fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<String, RunError> {
+    match command {
+        Command::Actions => Ok(output::ACTIONS_TABLE.to_string()),
+
+        Command::Monitors => {
+            #[cfg(windows)]
+            {
+                let list = desktop::list_monitors().map_err(|e| plain_err(e, cancel))?;
+                output::format_monitors(&list, mode).map_err(|e| plain_err(e, cancel))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(plain_err(
+                    "monitors currently requires Windows".into(),
+                    cancel,
+                ))
             }
         }
-        return Ok(());
+
+        Command::Apps { monitor_id } => {
+            #[cfg(windows)]
+            {
+                let apps = desktop::list_apps(monitor_id).map_err(|e| plain_err(e, cancel))?;
+                output::format_apps(&apps, monitor_id, mode).map_err(|e| plain_err(e, cancel))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = monitor_id;
+                Err(plain_err("apps currently requires Windows".into(), cancel))
+            }
+        }
+
+        Command::Focus { app_id } => {
+            #[cfg(windows)]
+            {
+                let target = desktop::resolve_window(&app_id).map_err(|e| plain_err(e, cancel))?;
+                let info =
+                    desktop::focus_window(&target, cancel).map_err(|e| plain_err(e, cancel))?;
+                match mode {
+                    OutputMode::Json => {
+                        serde_json::to_string(&info).map_err(|e| plain_err(e.to_string(), cancel))
+                    }
+                    OutputMode::Compact => Ok(format!("OK focused {}", info.id)),
+                    OutputMode::Verbose => Ok(format!(
+                        "OK focused {} ({} pid={} monitor={} bounds={},{} {}x{})",
+                        info.id,
+                        output::sanitize_cell(&info.name),
+                        info.pid,
+                        info.monitor_id,
+                        info.bounds.x,
+                        info.bounds.y,
+                        info.bounds.width,
+                        info.bounds.height
+                    )),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = app_id;
+                Err(plain_err("focus currently requires Windows".into(), cancel))
+            }
+        }
+
+        Command::Screenshot {
+            app_id,
+            monitor,
+            output: output_path,
+            crop,
+            max_size,
+        } => {
+            #[cfg(windows)]
+            {
+                let monitors = desktop::list_monitors().map_err(|e| plain_err(e, cancel))?;
+                let meta = match (app_id, monitor) {
+                    (Some(id), None) => {
+                        let target =
+                            desktop::resolve_window(&id).map_err(|e| plain_err(e, cancel))?;
+                        capture::capture_window_to_file(
+                            &target,
+                            &monitors,
+                            &output_path,
+                            crop.map(Into::into),
+                            max_size,
+                            cancel,
+                        )
+                        .map_err(|e| plain_err(e, cancel))?
+                    }
+                    (None, Some(mon_id)) => {
+                        let mon = monitors.by_id(mon_id).map_err(|e| plain_err(e, cancel))?;
+                        capture::capture_monitor_to_file(
+                            mon,
+                            &output_path,
+                            crop.map(Into::into),
+                            max_size,
+                            cancel,
+                        )
+                        .map_err(|e| plain_err(e, cancel))?
+                    }
+                    (None, None) => {
+                        return Err(plain_err(
+                            "Specify either <app_id> or --monitor <id> for screenshot".into(),
+                            cancel,
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(plain_err(
+                            "Specify either <app_id> or --monitor <id>, not both".into(),
+                            cancel,
+                        ));
+                    }
+                };
+                output::format_screenshot(&meta, mode).map_err(|e| plain_err(e, cancel))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (app_id, monitor, output_path, crop, max_size);
+                Err(plain_err(
+                    "screenshot currently requires Windows".into(),
+                    cancel,
+                ))
+            }
+        }
+
+        Command::Cursor { target } => {
+            let runner = make_runner(cancel)?;
+            let target = target.into_target();
+            let (x, y, vx, vy, label) = runner
+                .cursor_in_target(&target)
+                .map_err(|e| plain_err(e, cancel))?;
+            output::format_cursor(x, y, vx, vy, &label, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Wait { ms } => {
+            if ms > schema::MAX_WAIT_MS {
+                return Err(plain_err(
+                    format!("Wait duration must be <= {} ms", schema::MAX_WAIT_MS),
+                    cancel,
+                ));
+            }
+            let started = std::time::Instant::now();
+            cancel::sleep_cancellable(std::time::Duration::from_millis(ms), cancel)
+                .map_err(|e| plain_err(e, cancel))?;
+            let trace = runner::StepTrace {
+                action: "wait".into(),
+                compact: format!("OK waited {ms}ms"),
+                verbose: format!("wait {ms}ms"),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Move {
+            point,
+            target,
+            duration,
+        } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::Move {
+                value: point.as_array(),
+                duration_ms: duration,
+                monitor: None,
+                app: None,
+                abs: None,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Click {
+            point,
+            target,
+            button,
+        } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::Click {
+                value: point.map(|p| p.as_array()),
+                button: Some(button.button()),
+                monitor: None,
+                app: None,
+                abs: None,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::DoubleClick {
+            point,
+            target,
+            button,
+        } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::DoubleClick {
+                value: point.map(|p| p.as_array()),
+                button: Some(button.button()),
+                monitor: None,
+                app: None,
+                abs: None,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::MoveClick {
+            point,
+            target,
+            button,
+            duration,
+            delay,
+        } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::MoveClick {
+                value: point.as_array(),
+                button: Some(button.button()),
+                duration_ms: duration,
+                delay_ms: delay,
+                monitor: None,
+                app: None,
+                abs: None,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Hold {
+            ms,
+            point,
+            target,
+            button,
+        } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::Hold {
+                value: ms,
+                at: point.map(|p| p.as_array()),
+                button: Some(button.button()),
+                monitor: None,
+                app: None,
+                abs: None,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Drag {
+            from,
+            to,
+            target,
+            button,
+            duration,
+        } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::Drag {
+                from: from.as_array(),
+                to: to.as_array(),
+                button: Some(button.button()),
+                duration_ms: duration,
+                monitor: None,
+                app: None,
+                abs: None,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::ScrollUp { steps } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::ScrollUp { value: steps };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::ScrollDown { steps } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::ScrollDown { value: steps };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Type { text, delay } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::Type {
+                value: text,
+                delay_ms: Some(delay),
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Key { combo } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let action = ActionSpec::Key { value: combo };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
+        }
+
+        Command::Run {
+            file,
+            target,
+            delay,
+        } => {
+            let raw = read_automation_input(&file).map_err(|e| plain_err(e, cancel))?;
+            let parsed = parse_and_validate(&raw).map_err(|e| plain_err(e, cancel))?;
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let mut runner = make_runner(cancel)?;
+            let summary = runner.run_automation(&parsed, &target.into_target(), delay, cancel)?;
+            output::format_run(&summary, mode).map_err(|e| plain_err(e, cancel))
+        }
     }
-    let (stdin, stdout) = stdio();
-    let stdin = server::DisconnectReader {
-        inner: stdin,
-        shutdown: worker.shutdown_token(),
-    };
-    let server = server::MouseServer::new(mouse);
-    #[cfg(windows)]
-    let server = server.with_desktop(desktop).with_browser(browser);
-    let service = server.serve((stdin, stdout)).await?;
-    tokio::select! {
-        result = service.waiting() => { result?; }
-        result = tokio::signal::ctrl_c() => { result?; }
+}
+
+fn read_automation_input(source: &str) -> Result<String, String> {
+    if source == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("Cannot read automation JSON from stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(source)
+            .map_err(|e| format!("Cannot read automation file '{source}': {e}"))
     }
-    Ok(())
 }

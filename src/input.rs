@@ -1,27 +1,20 @@
-use std::{
-    sync::mpsc::{self, SyncSender, TrySendError},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-#[cfg(any(windows, test))]
-use enigo::Key;
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
-use schemars::JsonSchema;
+use enigo::{
+    Axis, Button, Coordinate, Direction, Enigo, InputResult, Key, Keyboard, Mouse, Settings,
+};
 use serde::Serialize;
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 
-#[cfg(windows)]
-use crate::native::ContentGeometry;
-#[cfg(any(windows, test))]
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+use crate::{
+    cancel::{CancelFlag, sleep_cancellable},
+    motion::{Rect, plan_motion, validate_position},
 };
 
-use crate::motion::{Rect, plan_motion, validate_position};
-use enigo::InputResult;
+pub(crate) const MAX_HOLD_MS: u64 = 30_000;
+pub(crate) const MAX_SCROLL_STEPS: i32 = 100;
+pub(crate) const MAX_TYPE_CHARS: usize = 10_000;
+pub(crate) const MAX_CHAR_DELAY_MS: u64 = 5_000;
+const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(45);
 
 /// A mouse and keyboard that know the area the cursor may move in.
 pub(crate) trait Desktop: Mouse + Keyboard {
@@ -66,7 +59,7 @@ pub(crate) fn use_physical_pixels() -> Result<(), String> {
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
-    // SAFETY: the documented constant changes only this dedicated input thread's DPI context.
+    // SAFETY: the documented constant changes only this thread's DPI awareness context.
     let previous =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if previous.is_null() {
@@ -78,724 +71,539 @@ pub(crate) fn use_physical_pixels() -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct Position {
     pub x: i32,
     pub y: i32,
-    /// Primary display size, kept for older clients.
     pub width: i32,
     pub height: i32,
-    /// Every pixel the cursor can address; the origin is negative when a monitor is left of or above the primary.
     pub desktop: Rect,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Operation {
-    Position,
-    Move {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyCombo {
+    pub modifiers: Vec<Key>,
+    pub key: Key,
+}
+
+pub(crate) fn parse_key_combo(spec: &str) -> Result<KeyCombo, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Key combo must not be empty".into());
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err(format!("Invalid key combo '{spec}'"));
+    }
+    let mut modifiers = Vec::new();
+    let mut main_key: Option<Key> = None;
+
+    for (idx, part) in parts.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        let is_last = idx + 1 == parts.len();
+        if let Some(modifier) = parse_modifier(&lower) {
+            if is_last && main_key.is_none() {
+                return Err(format!(
+                    "Key combo '{spec}' requires a non-modifier key (e.g. ctrl+a)"
+                ));
+            }
+            if modifiers.contains(&modifier) {
+                return Err(format!("Duplicate modifier '{part}' in key combo '{spec}'"));
+            }
+            modifiers.push(modifier);
+        } else if is_last {
+            main_key = Some(
+                parse_main_key(&lower)
+                    .ok_or_else(|| format!("Unknown key '{part}' in key combo '{spec}'"))?,
+            );
+        } else {
+            return Err(format!(
+                "'{part}' is not a modifier in key combo '{spec}'; modifiers must come before the key"
+            ));
+        }
+    }
+
+    let key = main_key.ok_or_else(|| format!("Key combo '{spec}' requires a key"))?;
+    Ok(KeyCombo { modifiers, key })
+}
+
+fn parse_modifier(name: &str) -> Option<Key> {
+    match name {
+        "ctrl" | "control" => Some(Key::Control),
+        "alt" | "option" => Some(Key::Alt),
+        "shift" => Some(Key::Shift),
+        "win" | "meta" | "super" | "cmd" => Some(Key::Meta),
+        _ => None,
+    }
+}
+
+fn parse_main_key(name: &str) -> Option<Key> {
+    let named = match name {
+        "enter" | "return" => Some(Key::Return),
+        "tab" => Some(Key::Tab),
+        "esc" | "escape" => Some(Key::Escape),
+        "space" => Some(Key::Space),
+        "backspace" | "bs" => Some(Key::Backspace),
+        "delete" | "del" => Some(Key::Delete),
+        "home" => Some(Key::Home),
+        "end" => Some(Key::End),
+        "pageup" | "pgup" => Some(Key::PageUp),
+        "pagedown" | "pgdn" => Some(Key::PageDown),
+        "up" => Some(Key::UpArrow),
+        "down" => Some(Key::DownArrow),
+        "left" => Some(Key::LeftArrow),
+        "right" => Some(Key::RightArrow),
+        "capslock" => Some(Key::CapsLock),
+        "f1" => Some(Key::F1),
+        "f2" => Some(Key::F2),
+        "f3" => Some(Key::F3),
+        "f4" => Some(Key::F4),
+        "f5" => Some(Key::F5),
+        "f6" => Some(Key::F6),
+        "f7" => Some(Key::F7),
+        "f8" => Some(Key::F8),
+        "f9" => Some(Key::F9),
+        "f10" => Some(Key::F10),
+        "f11" => Some(Key::F11),
+        "f12" => Some(Key::F12),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    let mut chars = name.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if ch.is_ascii_alphanumeric() {
+        return Some(alphanumeric_key(ch));
+    }
+    None
+}
+
+fn alphanumeric_key(ch: char) -> Key {
+    #[cfg(windows)]
+    {
+        match ch {
+            'a' => Key::A,
+            'b' => Key::B,
+            'c' => Key::C,
+            'd' => Key::D,
+            'e' => Key::E,
+            'f' => Key::F,
+            'g' => Key::G,
+            'h' => Key::H,
+            'i' => Key::I,
+            'j' => Key::J,
+            'k' => Key::K,
+            'l' => Key::L,
+            'm' => Key::M,
+            'n' => Key::N,
+            'o' => Key::O,
+            'p' => Key::P,
+            'q' => Key::Q,
+            'r' => Key::R,
+            's' => Key::S,
+            't' => Key::T,
+            'u' => Key::U,
+            'v' => Key::V,
+            'w' => Key::W,
+            'x' => Key::X,
+            'y' => Key::Y,
+            'z' => Key::Z,
+            '0' => Key::Num0,
+            '1' => Key::Num1,
+            '2' => Key::Num2,
+            '3' => Key::Num3,
+            '4' => Key::Num4,
+            '5' => Key::Num5,
+            '6' => Key::Num6,
+            '7' => Key::Num7,
+            '8' => Key::Num8,
+            '9' => Key::Num9,
+            _ => Key::Unicode(ch),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Key::Unicode(ch)
+    }
+}
+
+struct MouseContext {
+    display: (i32, i32),
+    desktop: Rect,
+    start: (i32, i32),
+}
+
+/// Synchronous, cancellable input engine shared by single commands and batch runs.
+pub(crate) struct InputEngine<M: Desktop> {
+    mouse: M,
+}
+
+impl<M: Desktop> InputEngine<M> {
+    pub(crate) fn new(mouse: M) -> Self {
+        Self { mouse }
+    }
+
+    fn read_context(&self) -> Result<MouseContext, String> {
+        let display = self.mouse.main_display().map_err(|e| e.to_string())?;
+        let desktop = self.mouse.desktop().map_err(|e| e.to_string())?;
+        validate_position((desktop.x, desktop.y), desktop)?;
+        let start = self.mouse.location().map_err(|e| e.to_string())?;
+        Ok(MouseContext {
+            display,
+            desktop,
+            start,
+        })
+    }
+
+    fn ensure_on_screen(
+        &self,
+        point: (i32, i32),
+        desktop: Rect,
+        label: &str,
+    ) -> Result<(), String> {
+        validate_position(point, desktop)?;
+        if !self.mouse.on_screen(point) {
+            return Err(format!("{label} must be on a display"));
+        }
+        Ok(())
+    }
+
+    fn current_position(&self, display: (i32, i32), desktop: Rect) -> Result<Position, String> {
+        let (x, y) = self.mouse.location().map_err(|e| e.to_string())?;
+        Ok(Position {
+            x,
+            y,
+            width: display.0,
+            height: display.1,
+            desktop,
+        })
+    }
+
+    pub(crate) fn position(&self) -> Result<Position, String> {
+        let MouseContext {
+            display,
+            desktop,
+            start: (x, y),
+        } = self.read_context()?;
+        Ok(Position {
+            x,
+            y,
+            width: display.0,
+            height: display.1,
+            desktop,
+        })
+    }
+
+    pub(crate) fn move_to(
+        &mut self,
         x: i32,
         y: i32,
         duration_ms: Option<u64>,
-    },
-    Click(Button),
-    Scroll {
+        cancel: &CancelFlag,
+    ) -> Result<Position, String> {
+        check_cancel(cancel)?;
+        let MouseContext {
+            display,
+            desktop,
+            start,
+        } = self.read_context()?;
+        self.ensure_on_screen(start, desktop, "Cursor")?;
+        self.ensure_on_screen((x, y), desktop, "Position")?;
+        self.move_along_curve(start, (x, y), desktop, duration_ms, cancel)?;
+        self.current_position(display, desktop)
+    }
+
+    fn move_along_curve(
+        &mut self,
+        start: (i32, i32),
+        target: (i32, i32),
+        desktop: Rect,
+        duration_ms: Option<u64>,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        let steps = plan_motion(start, target, desktop, duration_ms)?;
+        let began = Instant::now();
+        for step in steps.into_iter().skip(1) {
+            let deadline = began + step.at;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            sleep_cancellable(remaining, cancel)?;
+            check_cancel(cancel)?;
+            self.mouse
+                .move_mouse(step.x, step.y, Coordinate::Abs)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn press_and_release_button(&mut self, button: Button) -> Result<(), String> {
+        let pressed = self.mouse.button(button, Direction::Press);
+        // A failed OS call may still have pressed the button, so always release it.
+        let released = self.mouse.button(button, Direction::Release);
+        if released.is_err() {
+            let _ = self.mouse.button(button, Direction::Release);
+        }
+        pressed.map_err(|e| e.to_string())?;
+        released.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn release_button_defensively(&mut self, button: Button) -> Result<(), String> {
+        let released = self.mouse.button(button, Direction::Release);
+        if released.is_err() {
+            let _ = self.mouse.button(button, Direction::Release);
+        }
+        released.map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn click(
+        &mut self,
+        button: Button,
+        cancel: &CancelFlag,
+    ) -> Result<Position, String> {
+        check_cancel(cancel)?;
+        let MouseContext {
+            display,
+            desktop,
+            start,
+        } = self.read_context()?;
+        self.ensure_on_screen(start, desktop, "Cursor")?;
+        check_cancel(cancel)?;
+        self.press_and_release_button(button)?;
+        Ok(Position {
+            x: start.0,
+            y: start.1,
+            width: display.0,
+            height: display.1,
+            desktop,
+        })
+    }
+
+    pub(crate) fn double_click(
+        &mut self,
+        button: Button,
+        cancel: &CancelFlag,
+    ) -> Result<Position, String> {
+        check_cancel(cancel)?;
+        let MouseContext {
+            display,
+            desktop,
+            start,
+        } = self.read_context()?;
+        self.ensure_on_screen(start, desktop, "Cursor")?;
+        check_cancel(cancel)?;
+        self.press_and_release_button(button)?;
+        sleep_cancellable(DOUBLE_CLICK_GAP, cancel)?;
+        self.press_and_release_button(button)?;
+        Ok(Position {
+            x: start.0,
+            y: start.1,
+            width: display.0,
+            height: display.1,
+            desktop,
+        })
+    }
+
+    pub(crate) fn hold(
+        &mut self,
+        button: Button,
+        duration_ms: u64,
+        cancel: &CancelFlag,
+    ) -> Result<Position, String> {
+        if !(1..=MAX_HOLD_MS).contains(&duration_ms) {
+            return Err(format!(
+                "Hold duration must be between 1 and {MAX_HOLD_MS} milliseconds"
+            ));
+        }
+        check_cancel(cancel)?;
+        let MouseContext {
+            display,
+            desktop,
+            start,
+        } = self.read_context()?;
+        self.ensure_on_screen(start, desktop, "Cursor")?;
+        check_cancel(cancel)?;
+        let pressed = self.mouse.button(button, Direction::Press);
+        let hold_result = if pressed.is_ok() {
+            sleep_cancellable(Duration::from_millis(duration_ms), cancel)
+        } else {
+            Ok(())
+        };
+        let released = self.release_button_defensively(button);
+        pressed.map_err(|e| e.to_string())?;
+        hold_result?;
+        released?;
+        Ok(Position {
+            x: start.0,
+            y: start.1,
+            width: display.0,
+            height: display.1,
+            desktop,
+        })
+    }
+
+    pub(crate) fn drag(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        button: Button,
+        duration_ms: Option<u64>,
+        cancel: &CancelFlag,
+    ) -> Result<Position, String> {
+        check_cancel(cancel)?;
+        let MouseContext {
+            display,
+            desktop,
+            start,
+        } = self.read_context()?;
+        self.ensure_on_screen(start, desktop, "Cursor")?;
+        self.ensure_on_screen(from, desktop, "Drag start")?;
+        self.ensure_on_screen(to, desktop, "Drag end")?;
+        self.move_along_curve(start, from, desktop, None, cancel)?;
+        check_cancel(cancel)?;
+        let pressed = self.mouse.button(button, Direction::Press);
+        let drag_result = if pressed.is_ok() {
+            self.move_along_curve(from, to, desktop, duration_ms, cancel)
+        } else {
+            Ok(())
+        };
+        let released = self.release_button_defensively(button);
+        pressed.map_err(|e| e.to_string())?;
+        drag_result?;
+        released?;
+        self.current_position(display, desktop)
+    }
+
+    pub(crate) fn scroll(
+        &mut self,
         amount: i32,
         axis: Axis,
-    },
-}
-
-/// The only keys KMM can send; a closed set keeps browser input auditable.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Keystroke {
-    SelectAll,
-    FocusAddressBar,
-    NextTab,
-    Enter,
-    Delete,
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Typed {
-    Key(Keystroke),
-    Text(String),
-}
-
-struct Request {
-    operation: Operation,
-    cancelled: CancellationToken,
-    reply: oneshot::Sender<Result<Position, String>>,
-}
-
-enum Work {
-    Input(Request),
-    #[cfg(any(windows, test))]
-    Transaction(TransactionRequest),
-}
-
-#[cfg(any(windows, test))]
-struct TransactionRequest {
-    commands: mpsc::Receiver<TransactionCommand>,
-    cancelled: CancellationToken,
-    deadline: Instant,
-    ready: oneshot::Sender<Result<(), String>>,
-    click_state: Arc<AtomicU8>,
-}
-
-#[cfg(any(windows, test))]
-enum TransactionCommand {
-    Execute {
-        operation: Operation,
-        #[cfg(windows)]
-        guard: Option<ContentGeometry>,
-        reply: oneshot::Sender<Result<Position, String>>,
-    },
-    #[cfg(windows)]
-    Type {
-        input: Typed,
-        guard: ContentGeometry,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    #[cfg(windows)]
-    Geometry {
-        pid: u32,
-        target: crate::desktop::WindowTarget,
-        reply: oneshot::Sender<Result<ContentGeometry, String>>,
-    },
-    #[cfg(windows)]
-    Activate {
-        target: crate::desktop::WindowTarget,
-        reply: oneshot::Sender<Result<crate::desktop::WindowInfo, String>>,
-    },
-    #[cfg(windows)]
-    MoveWindowToPrimary {
-        target: crate::desktop::WindowTarget,
-        reply: oneshot::Sender<Result<crate::desktop::WindowInfo, String>>,
-    },
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClickState {
-    NotSent,
-    Unknown,
-    Sent,
-}
-
-/// Dropping the lease stops its pending input before the next queued request runs.
-#[cfg(any(windows, test))]
-pub(crate) struct MouseTransaction {
-    commands: SyncSender<TransactionCommand>,
-    cancelled: CancellationToken,
-    shutdown: CancellationToken,
-    deadline: Instant,
-    click_state: Arc<AtomicU8>,
-}
-
-#[derive(Clone)]
-pub(crate) struct MouseClient {
-    sender: SyncSender<Work>,
-    shutdown: CancellationToken,
-}
-
-pub(crate) struct InputWorker {
-    thread: Option<JoinHandle<()>>,
-    shutdown: CancellationToken,
-}
-
-impl MouseClient {
-    pub(crate) fn spawn<F, M>(factory: F) -> std::io::Result<(Self, InputWorker)>
-    where
-        F: FnOnce() -> Result<M, String> + Send + 'static,
-        M: Desktop + 'static,
-    {
-        let (sender, receiver) = mpsc::sync_channel::<Work>(1);
-        let shutdown = CancellationToken::new();
-        let stopped = shutdown.clone();
-        let thread = thread::Builder::new()
-            .name("kmm-input".into())
-            .spawn(move || {
-                let mut mouse = factory();
-                if let Err(error) = &mouse {
-                    eprintln!("{error}");
-                }
-                while !stopped.is_cancelled() {
-                    let work = match receiver.recv_timeout(Duration::from_millis(8)) {
-                        Ok(request) => request,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    match work {
-                        Work::Input(request) => {
-                            let cancelled = || {
-                                stopped.is_cancelled()
-                                    || request.cancelled.is_cancelled()
-                                    || request.reply.is_closed()
-                            };
-                            let result = match &mut mouse {
-                                Ok(mouse) => perform(mouse, request.operation, cancelled),
-                                Err(error) => Err(error.clone()),
-                            };
-                            let _ = request.reply.send(result);
-                        }
-                        #[cfg(any(windows, test))]
-                        Work::Transaction(request) => {
-                            run_transaction(&mut mouse, request, &stopped)
-                        }
-                    }
-                }
-            })?;
-        Ok((
-            Self {
-                sender,
-                shutdown: shutdown.clone(),
-            },
-            InputWorker {
-                thread: Some(thread),
-                shutdown,
-            },
-        ))
-    }
-
-    pub(crate) async fn execute(
-        &self,
-        operation: Operation,
-        cancelled: CancellationToken,
+        cancel: &CancelFlag,
     ) -> Result<Position, String> {
-        if self.shutdown.is_cancelled() || cancelled.is_cancelled() {
-            return Err("Mouse operation cancelled".into());
+        if amount == 0 || !(-MAX_SCROLL_STEPS..=MAX_SCROLL_STEPS).contains(&amount) {
+            return Err(format!(
+                "Scroll amount must be non-zero and between -{MAX_SCROLL_STEPS} and {MAX_SCROLL_STEPS} steps"
+            ));
         }
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(Work::Input(Request {
-                operation,
-                cancelled,
-                reply,
-            }))
-            .map_err(queue_error)?;
-        response
-            .await
-            .map_err(|_| "Mouse worker stopped".to_string())?
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) async fn transaction(
-        &self,
-        cancelled: CancellationToken,
-    ) -> Result<MouseTransaction, String> {
-        self.transaction_until(cancelled, Instant::now() + Duration::from_secs(10))
-            .await
-    }
-
-    #[cfg(any(windows, test))]
-    async fn transaction_until(
-        &self,
-        cancelled: CancellationToken,
-        deadline: Instant,
-    ) -> Result<MouseTransaction, String> {
-        if self.shutdown.is_cancelled() || cancelled.is_cancelled() {
-            return Err("Mouse operation cancelled".into());
+        check_cancel(cancel)?;
+        let MouseContext {
+            display,
+            desktop,
+            start,
+        } = self.read_context()?;
+        self.ensure_on_screen(start, desktop, "Cursor")?;
+        for _ in 0..amount.unsigned_abs() {
+            check_cancel(cancel)?;
+            self.mouse
+                .scroll(amount.signum(), axis)
+                .map_err(|e| e.to_string())?;
         }
-        let cancelled = cancelled.child_token();
-        let (commands, receiver) = mpsc::sync_channel(1);
-        let click_state = Arc::new(AtomicU8::new(0));
-        let lease = MouseTransaction {
-            commands,
-            cancelled: cancelled.clone(),
-            shutdown: self.shutdown.clone(),
-            deadline,
-            click_state: click_state.clone(),
-        };
-        let (ready, response) = oneshot::channel();
-        self.sender
-            .try_send(Work::Transaction(TransactionRequest {
-                commands: receiver,
-                cancelled,
-                deadline,
-                ready,
-                click_state,
-            }))
-            .map_err(queue_error)?;
-        lease.receive(response).await?;
-        Ok(lease)
-    }
-}
-
-fn queue_error<T>(error: TrySendError<T>) -> String {
-    match error {
-        TrySendError::Full(_) => "Mouse worker is busy; retry after the current operation",
-        TrySendError::Disconnected(_) => "Mouse worker is unavailable",
-    }
-    .into()
-}
-
-#[cfg(any(windows, test))]
-impl MouseTransaction {
-    async fn receive<T>(
-        &self,
-        response: oneshot::Receiver<Result<T, String>>,
-    ) -> Result<T, String> {
-        tokio::select! {
-            result = response => result.map_err(|_| "Mouse transaction stopped".to_string())?,
-            () = self.cancelled.cancelled() => Err("Mouse operation cancelled".into()),
-            () = self.shutdown.cancelled() => Err("Mouse operation cancelled".into()),
-            () = tokio::time::sleep_until(self.deadline.into()) => {
-                self.cancelled.cancel();
-                Err("Mouse transaction deadline exceeded".into())
-            }
-        }
+        Ok(Position {
+            x: start.0,
+            y: start.1,
+            width: display.0,
+            height: display.1,
+            desktop,
+        })
     }
 
-    pub(crate) async fn execute(&mut self, operation: Operation) -> Result<Position, String> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(TransactionCommand::Execute {
-                operation,
-                #[cfg(windows)]
-                guard: None,
-                reply,
-            })
-            .map_err(queue_error)?;
-        self.receive(response).await
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn execute_guarded(
+    pub(crate) fn type_text(
         &mut self,
-        operation: Operation,
-        guard: ContentGeometry,
-    ) -> Result<Position, String> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(TransactionCommand::Execute {
-                operation,
-                guard: Some(guard),
-                reply,
-            })
-            .map_err(queue_error)?;
-        self.receive(response).await
-    }
-
-    /// Sends keys only while `guard`'s browser window stays foreground and unchanged.
-    #[cfg(windows)]
-    pub(crate) async fn type_guarded(
-        &mut self,
-        input: Typed,
-        guard: ContentGeometry,
+        text: &str,
+        char_delay_ms: u64,
+        cancel: &CancelFlag,
     ) -> Result<(), String> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(TransactionCommand::Type {
-                input,
-                guard,
-                reply,
-            })
-            .map_err(queue_error)?;
-        self.receive(response).await
+        if text.is_empty() {
+            return Err("Text must not be empty".into());
+        }
+        if text.chars().count() > MAX_TYPE_CHARS {
+            return Err(format!("Text exceeds {MAX_TYPE_CHARS} characters"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("Text must not contain control characters".into());
+        }
+        if char_delay_ms > MAX_CHAR_DELAY_MS {
+            return Err(format!(
+                "Character delay must be at most {MAX_CHAR_DELAY_MS} milliseconds"
+            ));
+        }
+        let mut buffer = [0u8; 4];
+        let delay = Duration::from_millis(char_delay_ms);
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            check_cancel(cancel)?;
+            self.mouse
+                .text(c.encode_utf8(&mut buffer))
+                .map_err(|e| e.to_string())?;
+            if char_delay_ms > 0 && chars.peek().is_some() {
+                sleep_cancellable(delay, cancel)?;
+            }
+        }
+        Ok(())
     }
 
-    #[cfg(windows)]
-    pub(crate) async fn geometry(
+    pub(crate) fn key_combo(
         &mut self,
-        pid: u32,
-        target: crate::desktop::WindowTarget,
-    ) -> Result<ContentGeometry, String> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(TransactionCommand::Geometry { pid, target, reply })
-            .map_err(queue_error)?;
-        self.receive(response).await
-    }
+        combo: &KeyCombo,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        check_cancel(cancel)?;
+        let mut pressed_mods = Vec::with_capacity(combo.modifiers.len());
+        let mut action_err: Option<String> = None;
 
-    #[cfg(windows)]
-    pub(crate) async fn activate(
-        &mut self,
-        target: crate::desktop::WindowTarget,
-    ) -> Result<crate::desktop::WindowInfo, String> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(TransactionCommand::Activate { target, reply })
-            .map_err(queue_error)?;
-        self.receive(response).await
-    }
-
-    pub(crate) fn click_state(&self) -> ClickState {
-        match self.click_state.load(Ordering::Acquire) {
-            0 => ClickState::NotSent,
-            2 => ClickState::Sent,
-            _ => ClickState::Unknown,
-        }
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn move_window_to_primary(
-        &mut self,
-        target: crate::desktop::WindowTarget,
-    ) -> Result<crate::desktop::WindowInfo, String> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .try_send(TransactionCommand::MoveWindowToPrimary { target, reply })
-            .map_err(queue_error)?;
-        self.receive(response).await
-    }
-}
-
-#[cfg(any(windows, test))]
-impl Drop for MouseTransaction {
-    fn drop(&mut self) {
-        self.cancelled.cancel();
-    }
-}
-
-#[cfg(any(windows, test))]
-fn run_transaction<M: Desktop>(
-    mouse: &mut Result<M, String>,
-    request: TransactionRequest,
-    shutdown: &CancellationToken,
-) {
-    let cancelled = || {
-        shutdown.is_cancelled()
-            || request.cancelled.is_cancelled()
-            || Instant::now() >= request.deadline
-    };
-    let mouse = match mouse {
-        Ok(mouse) if !cancelled() => mouse,
-        Ok(_) => {
-            let _ = request.ready.send(Err("Mouse operation cancelled".into()));
-            return;
-        }
-        Err(error) => {
-            let _ = request.ready.send(Err(error.clone()));
-            return;
-        }
-    };
-    if request.ready.send(Ok(())).is_err() {
-        return;
-    }
-    #[cfg(windows)]
-    let mut last_target: Option<(ContentGeometry, (i32, i32))> = None;
-    #[cfg(windows)]
-    let mut window_target: Option<crate::desktop::WindowTarget> = None;
-    while !cancelled() {
-        let command = match request.commands.recv_timeout(Duration::from_millis(8)) {
-            Ok(command) => command,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        match command {
-            TransactionCommand::Execute {
-                operation,
-                #[cfg(windows)]
-                guard,
-                reply,
-            } => {
-                let stopped = || cancelled() || reply.is_closed();
-                #[cfg(windows)]
-                let point = match operation {
-                    Operation::Move { x, y, .. } => Some((x, y)),
-                    Operation::Click(_) | Operation::Scroll { .. } => last_target
-                        .filter(|(previous, _)| Some(*previous) == guard)
-                        .map(|(_, point)| point),
-                    _ => None,
-                };
-                let verify = || {
-                    #[cfg(windows)]
-                    if let Some(guard) = guard {
-                        window_target
-                            .as_ref()
-                            .ok_or("A guarded operation requires a selected window")?
-                            .verify()?;
-                        guard.verify(point)?;
-                        if matches!(operation, Operation::Click(_) | Operation::Scroll { .. }) {
-                            let point = point.ok_or(
-                                "A guarded click or scroll requires a preceding guarded move",
-                            )?;
-                            if crate::native::cursor_position()? != point {
-                                return Err("Cursor moved after target validation".into());
-                            }
-                        }
-                    }
-                    Ok(())
-                };
-                let result = perform_checked(
-                    mouse,
-                    operation,
-                    stopped,
-                    verify,
-                    Some(&request.click_state),
-                );
-                #[cfg(windows)]
-                if let (Ok(_), Some(guard), Operation::Move { x, y, .. }) =
-                    (&result, guard, operation)
-                {
-                    last_target = Some((guard, (x, y)));
+        for &modifier in &combo.modifiers {
+            if let Err(err) = check_cancel(cancel) {
+                action_err = Some(err);
+                break;
+            }
+            match self.mouse.key(modifier, Direction::Press) {
+                Ok(()) => pressed_mods.push(modifier),
+                Err(err) => {
+                    // Press may have partially taken effect; include it for defensive release.
+                    pressed_mods.push(modifier);
+                    action_err = Some(err.to_string());
+                    break;
                 }
-                let _ = reply.send(result);
             }
-            #[cfg(windows)]
-            TransactionCommand::Type {
-                input,
-                guard,
-                reply,
-            } => {
-                let stopped = || cancelled() || reply.is_closed();
-                let verify = || {
-                    window_target
-                        .as_ref()
-                        .ok_or("Keyboard input requires a selected window")?
-                        .verify()?;
-                    guard.verify(None)
-                };
-                let result = type_checked(mouse, &input, stopped, verify, &request.click_state);
-                let _ = reply.send(result);
+        }
+
+        if action_err.is_none() {
+            if let Err(err) = check_cancel(cancel) {
+                action_err = Some(err);
+            } else if let Err(err) = self.mouse.key(combo.key, Direction::Click) {
+                action_err = Some(err.to_string());
             }
-            #[cfg(windows)]
-            TransactionCommand::Geometry { pid, target, reply } => {
-                let result = if cancelled() || reply.is_closed() {
-                    Err("Mouse operation cancelled".into())
-                } else {
-                    target
-                        .verify()
-                        .and_then(|()| crate::native::ContentGeometry::read(pid, target.hwnd))
-                };
-                if result.is_ok() {
-                    window_target = Some(target);
-                    last_target = None;
+        }
+
+        let mut release_err: Option<String> = None;
+        for modifier in pressed_mods.into_iter().rev() {
+            if let Err(err) = self.mouse.key(modifier, Direction::Release) {
+                let _ = self.mouse.key(modifier, Direction::Release);
+                if release_err.is_none() {
+                    release_err = Some(err.to_string());
                 }
-                let _ = reply.send(result);
-            }
-            #[cfg(windows)]
-            TransactionCommand::Activate { target, reply } => {
-                let result = crate::desktop::activate(&target, || cancelled() || reply.is_closed());
-                last_target = None;
-                window_target = None;
-                let _ = reply.send(result);
-            }
-            #[cfg(windows)]
-            TransactionCommand::MoveWindowToPrimary { target, reply } => {
-                let result =
-                    crate::desktop::move_to_primary(&target, || cancelled() || reply.is_closed());
-                last_target = None;
-                window_target = None;
-                let _ = reply.send(result);
             }
         }
+
+        if let Some(err) = action_err {
+            return Err(err);
+        }
+        if let Some(err) = release_err {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
-impl InputWorker {
-    pub(crate) fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
-    }
-}
-
-impl Drop for InputWorker {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            eprintln!("Mouse worker terminated unexpectedly");
-        }
-    }
-}
-
-fn perform(
-    mouse: &mut impl Desktop,
-    operation: Operation,
-    cancelled: impl Fn() -> bool,
-) -> Result<Position, String> {
-    perform_checked(mouse, operation, cancelled, || Ok(()), None)
-}
-
-fn perform_checked(
-    mouse: &mut impl Desktop,
-    operation: Operation,
-    cancelled: impl Fn() -> bool,
-    verify: impl Fn() -> Result<(), String>,
-    #[cfg(any(windows, test))] click_state: Option<&AtomicU8>,
-    #[cfg(not(any(windows, test)))] _click_state: Option<&()>,
-) -> Result<Position, String> {
-    let check_cancelled = || {
-        if cancelled() {
-            Err("Mouse operation cancelled".to_string())
-        } else {
-            verify()
-        }
-    };
-    check_cancelled()?;
-    let display = mouse.main_display().map_err(|error| error.to_string())?;
-    let desktop = mouse.desktop().map_err(|error| error.to_string())?;
-    validate_position((desktop.x, desktop.y), desktop)?;
-    let start = mouse.location().map_err(|error| error.to_string())?;
-    if !matches!(operation, Operation::Position) {
-        validate_position(start, desktop)?;
-        if !mouse.on_screen(start) {
-            return Err("Cursor is not on a display".into());
-        }
-    }
-    check_cancelled()?;
-    match operation {
-        Operation::Position => {}
-        Operation::Move { x, y, duration_ms } => {
-            validate_position((x, y), desktop)?;
-            if !mouse.on_screen((x, y)) {
-                return Err("Position must be on a display".into());
-            }
-            // ponytail: intermediate samples may cross a gap between monitors; Windows clamps them
-            // and the validated target is always the last step. Route around gaps if that matters.
-            let steps = plan_motion(start, (x, y), desktop, duration_ms)?;
-            let began = Instant::now();
-            for step in steps.into_iter().skip(1) {
-                let deadline = began + step.at;
-                while Instant::now() < deadline {
-                    check_cancelled()?;
-                    thread::sleep(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(8)),
-                    );
-                }
-                check_cancelled()?;
-                mouse
-                    .move_mouse(step.x, step.y, Coordinate::Abs)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        Operation::Click(button) => {
-            #[cfg(any(windows, test))]
-            if let Some(state) = click_state {
-                state.store(1, Ordering::Release);
-            }
-            let pressed = mouse.button(button, Direction::Press);
-            // A failed OS call may still have pressed the button, so always release it.
-            let released = mouse.button(button, Direction::Release);
-            if released.is_err() {
-                let _ = mouse.button(button, Direction::Release);
-            }
-            pressed.map_err(|error| error.to_string())?;
-            released.map_err(|error| error.to_string())?;
-            #[cfg(any(windows, test))]
-            if let Some(state) = click_state {
-                state.store(2, Ordering::Release);
-            }
-        }
-        Operation::Scroll { amount, axis } => {
-            if !(-100..=100).contains(&amount) {
-                return Err("Scroll amount must be between -100 and 100 wheel steps".into());
-            }
-            for _ in 0..amount.unsigned_abs() {
-                check_cancelled()?;
-                mouse
-                    .scroll(amount.signum(), axis)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    check_cancelled()?;
-    let (x, y) = if matches!(operation, Operation::Move { .. }) {
-        mouse.location().map_err(|error| error.to_string())?
-    } else {
-        start
-    };
-    Ok(Position {
-        x,
-        y,
-        width: display.0,
-        height: display.1,
-        desktop,
-    })
-}
-
-/// Holds Ctrl around `key` and always releases it, as clicks always release the button.
-#[cfg(any(windows, test))]
-fn chord(keyboard: &mut impl Keyboard, key: Key) -> Result<(), String> {
-    let pressed = keyboard.key(Key::Control, Direction::Press);
-    let clicked = if pressed.is_ok() {
-        keyboard.key(key, Direction::Click)
+fn check_cancel(cancel: &CancelFlag) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        Err("Operation cancelled".into())
     } else {
         Ok(())
-    };
-    let released = keyboard.key(Key::Control, Direction::Release);
-    if released.is_err() {
-        let _ = keyboard.key(Key::Control, Direction::Release);
     }
-    pressed
-        .and(clicked)
-        .and(released)
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(any(windows, test))]
-fn letter(c: char) -> Key {
-    #[cfg(windows)]
-    return match c {
-        'a' => Key::A,
-        _ => Key::L,
-    };
-    #[cfg(not(windows))]
-    Key::Unicode(c)
-}
-
-/// Sends keys one at a time, re-checking cancellation and the window before each.
-///
-/// `state` ends at 2 (sent) only when everything was delivered, and stays 1 (unknown) after a
-/// partial send, because already-delivered keys cannot be taken back.
-#[cfg(any(windows, test))]
-fn type_checked(
-    keyboard: &mut impl Keyboard,
-    input: &Typed,
-    cancelled: impl Fn() -> bool,
-    verify: impl Fn() -> Result<(), String>,
-    state: &AtomicU8,
-) -> Result<(), String> {
-    let check = || {
-        if cancelled() {
-            Err("Mouse operation cancelled".to_string())
-        } else {
-            verify()
-        }
-    };
-    if let Typed::Text(text) = input
-        && text.chars().any(char::is_control)
-    {
-        return Err("Text must not contain control characters".into());
-    }
-    check()?;
-    state.store(1, Ordering::Release);
-    match input {
-        Typed::Key(key) => {
-            let result = match key {
-                Keystroke::SelectAll => chord(keyboard, letter('a')),
-                Keystroke::FocusAddressBar => chord(keyboard, letter('l')),
-                Keystroke::NextTab => chord(keyboard, Key::PageDown),
-                Keystroke::Enter => keyboard
-                    .key(Key::Return, Direction::Click)
-                    .map_err(|e| e.to_string()),
-                Keystroke::Delete => keyboard
-                    .key(Key::Delete, Direction::Click)
-                    .map_err(|e| e.to_string()),
-            };
-            result?;
-        }
-        Typed::Text(text) => {
-            let mut buffer = [0; 4];
-            for c in text.chars() {
-                check()?;
-                keyboard
-                    .text(c.encode_utf8(&mut buffer))
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    state.store(2, Ordering::Release);
-    Ok(())
 }
 
 #[cfg(test)]
