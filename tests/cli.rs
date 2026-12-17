@@ -22,18 +22,21 @@ fn help_and_actions_print_compact_output_and_succeed() {
     assert!(stdout.contains("move-click x,y"));
     assert!(stdout.contains("scroll-down steps"));
     assert!(stdout.contains("--abs"));
+    assert!(stdout.contains("--mode human|instant"));
 
     let run_help = kmm().args(["run", "--help"]).output().unwrap();
     assert!(run_help.status.success());
     let stdout = String::from_utf8_lossy(&run_help.stdout);
     assert!(stdout.contains("automations"));
     assert!(stdout.contains("move-click"));
+    assert!(stdout.contains("mode"));
 }
 
 #[test]
 fn invalid_cli_arguments_return_exit_code_2() {
     for args in [
         &["--unknown-flag"][..],
+        &["--mode", "turbo", "wait", "10"],
         &["focus", "not-a-hex-id"],
         &["click", "10,20", "--monitor", "1", "--app", "1a04f2"],
         &["click", "--right", "--middle"],

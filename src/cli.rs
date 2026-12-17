@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::{
     runner::Target,
-    schema::{CropSpec, MouseButton, normalize_app_id},
+    schema::{CropSpec, ExecutionMode, MouseButton, normalize_app_id},
 };
 
 #[derive(Debug, Parser)]
@@ -22,6 +22,10 @@ pub(crate) struct Cli {
     /// Machine-readable JSON output
     #[arg(long, global = true, conflicts_with = "verbose")]
     pub json: bool,
+
+    /// Execution mode: 'human' (default: curved mouse, natural typing with typos) or 'instant'
+    #[arg(long, global = true, value_enum)]
+    pub mode: Option<ExecutionMode>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -316,9 +320,9 @@ pub(crate) enum Command {
         /// Text to type
         text: String,
 
-        /// Optional delay in ms between characters
-        #[arg(long, default_value_t = 0)]
-        delay: u64,
+        /// Base delay in ms between characters in human mode (default: ~75ms; ignored in instant mode)
+        #[arg(long)]
+        delay: Option<u64>,
     },
 
     /// Send a key or shortcut combo (e.g. enter, tab, ctrl+a, ctrl+shift+t)
@@ -353,7 +357,7 @@ pub(crate) enum Command {
 
 const RUN_JSON_HELP: &str = "\
 JSON schema example:
-  {\"delay_ms\":100,\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
+  {\"delay_ms\":100,\"mode\":\"human\",\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
     {\"type\":\"focus\",\"value\":\"1a04f2\"},
     {\"type\":\"move-click\",\"value\":[123,456],\"button\":\"left\"},
     {\"type\":\"type\",\"value\":\"Hello!\"},
@@ -365,6 +369,7 @@ JSON schema example:
     {\"type\":\"screenshot\",\"output\":\"out.png\"}
   ]}]}
 
+Modes (on file, block, or action): \"mode\":\"human\" (default) | \"mode\":\"instant\"
 Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
 Action types: focus, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
 
@@ -444,6 +449,26 @@ mod tests {
             parse(&["run", "-", "--verbose"]).unwrap().command,
             Command::Run { .. }
         ));
+        let cli = parse(&["--mode", "instant", "type", "hello"]).unwrap();
+        assert_eq!(cli.mode, Some(ExecutionMode::Instant));
+        assert!(matches!(
+            cli.command,
+            Command::Type {
+                ref text,
+                delay: None
+            } if text == "hello"
+        ));
+        let cli = parse(&["type", "hello", "--delay", "25", "--mode", "human"]).unwrap();
+        assert_eq!(cli.mode, Some(ExecutionMode::Human));
+        assert!(matches!(
+            cli.command,
+            Command::Type {
+                ref text,
+                delay: Some(25)
+            } if text == "hello"
+        ));
+        let cli = parse(&["run", "-", "--mode", "instant"]).unwrap();
+        assert_eq!(cli.mode, Some(ExecutionMode::Instant));
     }
 
     #[test]
@@ -458,6 +483,7 @@ mod tests {
             &["screenshot", "1a04f2", "--monitor", "1", "-o", "a.png"],
             &["monitors", "--verbose", "--json"],
             &["scroll-up", "0"],
+            &["--mode", "turbo", "wait", "10"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should fail");
         }
