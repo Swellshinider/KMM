@@ -427,7 +427,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             target,
             delay,
         } => {
-            let raw = read_automation_input(&file).map_err(|e| plain_err(e, cancel))?;
+            let raw = read_automation_input(&file, cancel).map_err(|e| plain_err(e, cancel))?;
             let parsed = parse_and_validate(&raw).map_err(|e| plain_err(e, cancel))?;
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -438,13 +438,30 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
     }
 }
 
-fn read_automation_input(source: &str) -> Result<String, String> {
+fn read_automation_input(source: &str, cancel: &CancelFlag) -> Result<String, String> {
     if source == "-" {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("Cannot read automation JSON from stdin: {e}"))?;
-        Ok(buf)
+        // Read on a helper thread so Ctrl+C can interrupt a blocked interactive stdin;
+        // the abandoned thread dies with the process.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = tx.send(std::io::stdin().read_to_string(&mut buf).map(|_| buf));
+        });
+        loop {
+            if cancel.is_cancelled() {
+                return Err("Operation cancelled".into());
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => {
+                    return result
+                        .map_err(|e| format!("Cannot read automation JSON from stdin: {e}"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Cannot read automation JSON from stdin".into());
+                }
+            }
+        }
     } else {
         std::fs::read_to_string(source)
             .map_err(|e| format!("Cannot read automation file '{source}': {e}"))

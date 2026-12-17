@@ -16,6 +16,7 @@ impl CancelFlag {
         Self::default()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows Ctrl+C/hotkey handlers and tests cancel
     pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }

@@ -458,11 +458,11 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
                     .unwrap_or_else(|| base_target.clone());
                 let (vx, vy, label) = self.resolve_point(*value, &effective)?;
+                if delay_ms.is_some_and(|ms| ms > MAX_DELAY_MS) {
+                    return Err(format!("Delay must be <= {MAX_DELAY_MS} ms"));
+                }
                 self.input.move_to(vx, vy, *duration_ms, cancel)?;
                 if let Some(ms) = delay_ms {
-                    if *ms > MAX_DELAY_MS {
-                        return Err(format!("Delay must be <= {MAX_DELAY_MS} ms"));
-                    }
                     sleep_cancellable(Duration::from_millis(*ms), cancel)?;
                 }
                 let pos = self.input.click(btn, cancel)?;

@@ -54,6 +54,7 @@ Options:
 --delay ms              | Delay between actions / chars / move-click
 --verbose / --json      | Detailed output or JSON format";
 
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows `focus` output uses it
 pub(crate) fn sanitize_cell(value: &str) -> String {
     value
         .replace('|', "/")
