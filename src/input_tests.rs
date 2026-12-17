@@ -316,6 +316,20 @@ fn human_typing_uses_non_instant_default_cadence_while_instant_is_immediate() {
 }
 
 #[test]
+fn instant_typing_honors_explicit_char_delay_without_typos() {
+    let (mouse, state) = FakeMouse::new();
+    let mut engine = InputEngine::with_seed(mouse, 1);
+    let started = Instant::now();
+    let stats = engine
+        .type_text("abc", Some(40), ExecutionMode::Instant, &CancelFlag::new())
+        .unwrap();
+    assert_eq!(stats, TypeStats { chars: 3, typos: 0 });
+    // Two gaps of exactly 40 ms; no delay after the last character.
+    assert!(started.elapsed() >= Duration::from_millis(80));
+    assert_eq!(state.lock().unwrap().events.len(), 3);
+}
+
+#[test]
 fn human_typing_cancels_cleanly_mid_typo() {
     let (mut mouse, state) = FakeMouse::new();
     let cancel = CancelFlag::new();

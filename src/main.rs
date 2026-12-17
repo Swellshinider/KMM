@@ -28,7 +28,7 @@ use crate::{
     input::{InputEngine, system_mouse},
     output::OutputMode,
     runner::{RunError, Runner, Target},
-    schema::{ActionSpec, ExecutionMode, parse_and_validate},
+    schema::{ActionSpec, parse_and_validate},
 };
 
 const EXIT_OK: u8 = 0;
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     let _ctrl_guard = native::ConsoleCtrlGuard::install(cancel.clone());
 
-    match dispatch(cli.command, mode, cli.mode, &cancel) {
+    match dispatch(cli.command, mode, &cancel) {
         Ok(text) => {
             if !text.is_empty() {
                 println!("{text}");
@@ -109,12 +109,8 @@ fn start_emergency_hotkey(cancel: &CancelFlag) -> Option<native::HotkeyGuard> {
     }
 }
 
-fn dispatch(
-    command: Command,
-    mode: OutputMode,
-    cli_exec_mode: Option<ExecutionMode>,
-    cancel: &CancelFlag,
-) -> Result<String, RunError> {
+fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<String, RunError> {
+    let cli_exec_mode = command.cli_mode();
     let exec_mode = cli_exec_mode.unwrap_or_default();
     match command {
         Command::Actions => Ok(output::ACTIONS_TABLE.to_string()),
@@ -270,6 +266,7 @@ fn dispatch(
             point,
             target,
             duration,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -290,6 +287,7 @@ fn dispatch(
             point,
             target,
             button,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -310,6 +308,7 @@ fn dispatch(
             point,
             target,
             button,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -332,6 +331,7 @@ fn dispatch(
             button,
             duration,
             delay,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -355,6 +355,7 @@ fn dispatch(
             point,
             target,
             button,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -378,6 +379,7 @@ fn dispatch(
             target,
             button,
             duration,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -414,7 +416,7 @@ fn dispatch(
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
-        Command::Type { text, delay } => {
+        Command::Type { text, delay, .. } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::Type {
@@ -440,6 +442,7 @@ fn dispatch(
             file,
             target,
             delay,
+            ..
         } => {
             let raw = read_automation_input(&file, cancel).map_err(|e| plain_err(e, cancel))?;
             let parsed = parse_and_validate(&raw).map_err(|e| plain_err(e, cancel))?;

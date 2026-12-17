@@ -99,8 +99,10 @@ kmm drag 100,100 400,300 --app 1a04f2
 Use `--mode human` (default) for smooth curved mouse trajectories and human-like
 typing (variable cadence plus a 5% chance per character of typing an adjacent
 QWERTY key, pausing briefly, backspacing, and retyping the right character), or
-`--mode instant` to jump directly and type immediately while still preserving
-inter-action `delay_ms` in `kmm run`.
+`--mode instant` to jump directly and type without typos, while still honoring
+explicit delays (`type --delay`, `move-click --delay`, `wait`, `hold`, and
+inter-action `delay_ms` in `kmm run`). `--mode` is accepted by movement, click,
+drag, `type`, and `run` commands.
 
 ### Run batch JSON automations
 

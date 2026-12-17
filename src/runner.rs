@@ -599,9 +599,11 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                     .input
                     .type_text(value, *delay_ms, effective_mode, cancel)?;
                 let verbose = match effective_mode {
-                    ExecutionMode::Instant => {
-                        format!("type {} chars (mode=instant)", stats.chars)
-                    }
+                    ExecutionMode::Instant => format!(
+                        "type {} chars (mode=instant, char_delay={}ms)",
+                        stats.chars,
+                        delay_ms.unwrap_or(0)
+                    ),
                     ExecutionMode::Human => {
                         let base = delay_ms.unwrap_or(DEFAULT_HUMAN_CHAR_DELAY_MS);
                         format!(

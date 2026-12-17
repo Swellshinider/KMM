@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(crate) const MAX_HOLD_MS: u64 = 30_000;
+const INSTANT_DRAG_SETTLE: Duration = Duration::from_millis(50);
 pub(crate) const MAX_SCROLL_STEPS: i32 = 100;
 pub(crate) const MAX_TYPE_CHARS: usize = 10_000;
 pub(crate) const MAX_CHAR_DELAY_MS: u64 = 5_000;
@@ -523,7 +524,7 @@ impl<M: Desktop> InputEngine<M> {
         check_cancel(cancel)?;
         let pressed = self.mouse.button(button, Direction::Press);
         let drag_result = if pressed.is_ok() {
-            self.move_to_target(from, to, desktop, duration_ms, mode, cancel)
+            self.drag_motion(from, to, desktop, duration_ms, mode, cancel)
         } else {
             Ok(())
         };
@@ -532,6 +533,27 @@ impl<M: Desktop> InputEngine<M> {
         drag_result?;
         released?;
         self.current_position(display, desktop)
+    }
+
+    /// Moves with the button held. A single jump with no pause is dropped by apps and the
+    /// shell (e.g. window title bars), so `instant` mode lets the press and the move settle.
+    fn drag_motion(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        desktop: Rect,
+        duration_ms: Option<u64>,
+        mode: ExecutionMode,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        if mode == ExecutionMode::Instant {
+            sleep_cancellable(INSTANT_DRAG_SETTLE, cancel)?;
+        }
+        self.move_to_target(from, to, desktop, duration_ms, mode, cancel)?;
+        if mode == ExecutionMode::Instant {
+            sleep_cancellable(INSTANT_DRAG_SETTLE, cancel)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn scroll(
@@ -595,11 +617,17 @@ impl<M: Desktop> InputEngine<M> {
         let mut buffer = [0u8; 4];
         match mode {
             ExecutionMode::Instant => {
-                for c in text.chars() {
+                // Fixed (no jitter) delay between characters; 0 ms unless explicitly set.
+                let delay = Duration::from_millis(char_delay_ms.unwrap_or(0));
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
                     check_cancel(cancel)?;
                     self.mouse
                         .text(c.encode_utf8(&mut buffer))
                         .map_err(|e| e.to_string())?;
+                    if !delay.is_zero() && chars.peek().is_some() {
+                        sleep_cancellable(delay, cancel)?;
+                    }
                 }
                 Ok(TypeStats {
                     chars: count,

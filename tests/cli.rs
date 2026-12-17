@@ -36,7 +36,8 @@ fn help_and_actions_print_compact_output_and_succeed() {
 fn invalid_cli_arguments_return_exit_code_2() {
     for args in [
         &["--unknown-flag"][..],
-        &["--mode", "turbo", "wait", "10"],
+        &["type", "x", "--mode", "turbo"],
+        &["wait", "10", "--mode", "instant"],
         &["focus", "not-a-hex-id"],
         &["click", "10,20", "--monitor", "1", "--app", "1a04f2"],
         &["click", "--right", "--middle"],
