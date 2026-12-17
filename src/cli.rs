@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::{
     runner::Target,
-    schema::{CropSpec, MouseButton, normalize_app_id},
+    schema::{CropSpec, ExecutionMode, MouseButton, normalize_app_id},
 };
 
 #[derive(Debug, Parser)]
@@ -25,6 +25,13 @@ pub(crate) struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, Args)]
+pub(crate) struct ModeArgs {
+    /// Execution mode: 'human' (default: curved mouse, natural typing with typos) or 'instant'
+    #[arg(long, value_enum)]
+    pub mode: Option<ExecutionMode>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -211,6 +218,9 @@ pub(crate) enum Command {
         /// Curved movement duration in ms (100-5000)
         #[arg(long)]
         duration: Option<u64>,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Click at x,y (or at current cursor position)
@@ -224,6 +234,9 @@ pub(crate) enum Command {
 
         #[command(flatten)]
         button: ButtonArgs,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Double-click at x,y (or at current cursor position)
@@ -237,6 +250,9 @@ pub(crate) enum Command {
 
         #[command(flatten)]
         button: ButtonArgs,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Smoothly move to x,y and click
@@ -258,6 +274,9 @@ pub(crate) enum Command {
         /// Pause in ms between move arrival and click
         #[arg(long)]
         delay: Option<u64>,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Press and hold mouse button for N milliseconds
@@ -274,6 +293,9 @@ pub(crate) enum Command {
 
         #[command(flatten)]
         button: ButtonArgs,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Smoothly drag from x1,y1 to x2,y2
@@ -295,6 +317,9 @@ pub(crate) enum Command {
         /// Drag movement duration in ms (100-5000)
         #[arg(long)]
         duration: Option<u64>,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Scroll up by N wheel steps (1-100)
@@ -316,9 +341,12 @@ pub(crate) enum Command {
         /// Text to type
         text: String,
 
-        /// Optional delay in ms between characters
-        #[arg(long, default_value_t = 0)]
-        delay: u64,
+        /// Delay in ms between characters (human: base cadence with jitter, default ~75ms; instant: fixed, default 0)
+        #[arg(long)]
+        delay: Option<u64>,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
 
     /// Send a key or shortcut combo (e.g. enter, tab, ctrl+a, ctrl+shift+t)
@@ -348,12 +376,32 @@ pub(crate) enum Command {
         /// Default delay in ms between actions
         #[arg(long)]
         delay: Option<u64>,
+
+        #[command(flatten)]
+        mode: ModeArgs,
     },
+}
+
+impl Command {
+    /// `--mode` given on the command line, for the commands that accept it.
+    pub(crate) fn cli_mode(&self) -> Option<ExecutionMode> {
+        match self {
+            Self::Move { mode, .. }
+            | Self::Click { mode, .. }
+            | Self::DoubleClick { mode, .. }
+            | Self::MoveClick { mode, .. }
+            | Self::Hold { mode, .. }
+            | Self::Drag { mode, .. }
+            | Self::Type { mode, .. }
+            | Self::Run { mode, .. } => mode.mode,
+            _ => None,
+        }
+    }
 }
 
 const RUN_JSON_HELP: &str = "\
 JSON schema example:
-  {\"delay_ms\":100,\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
+  {\"delay_ms\":100,\"mode\":\"human\",\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
     {\"type\":\"focus\",\"value\":\"1a04f2\"},
     {\"type\":\"move-click\",\"value\":[123,456],\"button\":\"left\"},
     {\"type\":\"type\",\"value\":\"Hello!\"},
@@ -365,6 +413,7 @@ JSON schema example:
     {\"type\":\"screenshot\",\"output\":\"out.png\"}
   ]}]}
 
+Modes (on file, block, or action): \"mode\":\"human\" (default) | \"mode\":\"instant\"
 Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
 Action types: focus, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
 
@@ -444,6 +493,31 @@ mod tests {
             parse(&["run", "-", "--verbose"]).unwrap().command,
             Command::Run { .. }
         ));
+        let cli = parse(&["type", "hello", "--mode", "instant"]).unwrap();
+        assert_eq!(cli.command.cli_mode(), Some(ExecutionMode::Instant));
+        assert!(matches!(
+            cli.command,
+            Command::Type {
+                ref text,
+                delay: None,
+                ..
+            } if text == "hello"
+        ));
+        let cli = parse(&["type", "hello", "--delay", "25", "--mode", "human"]).unwrap();
+        assert_eq!(cli.command.cli_mode(), Some(ExecutionMode::Human));
+        assert!(matches!(
+            cli.command,
+            Command::Type {
+                ref text,
+                delay: Some(25),
+                ..
+            } if text == "hello"
+        ));
+        let cli = parse(&["run", "-", "--mode", "instant"]).unwrap();
+        assert_eq!(cli.command.cli_mode(), Some(ExecutionMode::Instant));
+        let cli = parse(&["drag", "1,1", "5,5", "--mode", "instant"]).unwrap();
+        assert_eq!(cli.command.cli_mode(), Some(ExecutionMode::Instant));
+        assert_eq!(parse(&["type", "x"]).unwrap().command.cli_mode(), None);
     }
 
     #[test]
@@ -458,6 +532,11 @@ mod tests {
             &["screenshot", "1a04f2", "--monitor", "1", "-o", "a.png"],
             &["monitors", "--verbose", "--json"],
             &["scroll-up", "0"],
+            &["type", "x", "--mode", "turbo"],
+            // --mode only exists on commands that move or type.
+            &["wait", "10", "--mode", "instant"],
+            &["monitors", "--mode", "instant"],
+            &["--mode", "instant", "type", "x"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should fail");
         }

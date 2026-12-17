@@ -88,12 +88,21 @@ negative).
 kmm actions
 kmm move-click 123,456 --monitor 1
 kmm click 200,150 --app 1a04f2 --right
-kmm type "Hello, World!" --delay 25
+kmm type "Hello, World!"                 # human mode (default): natural cadence + 5% adjacent-key typos
+kmm type "Hello, World!" --mode instant  # instant mode: immediate input, no typos
 kmm key ctrl+a
 kmm scroll-down 3
 kmm hold 500 --right
 kmm drag 100,100 400,300 --app 1a04f2
 ```
+
+Use `--mode human` (default) for smooth curved mouse trajectories and human-like
+typing (variable cadence plus a 5% chance per character of typing an adjacent
+QWERTY key, pausing briefly, backspacing, and retyping the right character), or
+`--mode instant` to jump directly and type without typos, while still honoring
+explicit delays (`type --delay`, `move-click --delay`, `wait`, `hold`, and
+inter-action `delay_ms` in `kmm run`). `--mode` is accepted by movement, click,
+drag, `type`, and `run` commands.
 
 ### Run batch JSON automations
 
@@ -106,6 +115,7 @@ cat automation.json | kmm run -
 ```json
 {
   "delay_ms": 120,
+  "mode": "human",
   "automations": [
     {
       "app": "1a04f2",

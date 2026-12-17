@@ -49,6 +49,7 @@ Targets (default: --monitor 1):
 --abs                   | Raw virtual-desktop coords (may be negative)
 
 Options:
+--mode human|instant    | Execution mode on move/click/hold/drag/type/run (default: human; instant skips curves/typos, keeps delays)
 --right / --middle      | Right or middle mouse button
 --duration ms           | Curve duration (100-5000ms)
 --delay ms              | Delay between actions / chars / move-click

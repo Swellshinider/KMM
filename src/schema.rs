@@ -30,6 +30,23 @@ pub(crate) fn normalize_app_id(raw: &str) -> Result<String, String> {
     Ok(format!("{value:x}"))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ExecutionMode {
+    #[default]
+    Human,
+    Instant,
+}
+
+impl ExecutionMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Instant => "instant",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum MouseButton {
@@ -74,6 +91,7 @@ impl From<CropSpec> for crate::capture::Region {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AutomationFile {
     pub delay_ms: Option<u64>,
+    pub mode: Option<ExecutionMode>,
     pub automations: Vec<AutomationBlock>,
 }
 
@@ -84,6 +102,7 @@ pub(crate) struct AutomationBlock {
     pub app: Option<String>,
     pub abs: Option<bool>,
     pub delay_ms: Option<u64>,
+    pub mode: Option<ExecutionMode>,
     pub actions: Vec<ActionSpec>,
 }
 
@@ -96,6 +115,7 @@ pub(crate) enum ActionSpec {
     Move {
         value: [i32; 2],
         duration_ms: Option<u64>,
+        mode: Option<ExecutionMode>,
         monitor: Option<u32>,
         app: Option<String>,
         abs: Option<bool>,
@@ -103,6 +123,7 @@ pub(crate) enum ActionSpec {
     Click {
         value: Option<[i32; 2]>,
         button: Option<MouseButton>,
+        mode: Option<ExecutionMode>,
         monitor: Option<u32>,
         app: Option<String>,
         abs: Option<bool>,
@@ -110,6 +131,7 @@ pub(crate) enum ActionSpec {
     DoubleClick {
         value: Option<[i32; 2]>,
         button: Option<MouseButton>,
+        mode: Option<ExecutionMode>,
         monitor: Option<u32>,
         app: Option<String>,
         abs: Option<bool>,
@@ -119,6 +141,7 @@ pub(crate) enum ActionSpec {
         button: Option<MouseButton>,
         duration_ms: Option<u64>,
         delay_ms: Option<u64>,
+        mode: Option<ExecutionMode>,
         monitor: Option<u32>,
         app: Option<String>,
         abs: Option<bool>,
@@ -127,6 +150,7 @@ pub(crate) enum ActionSpec {
         value: u64,
         at: Option<[i32; 2]>,
         button: Option<MouseButton>,
+        mode: Option<ExecutionMode>,
         monitor: Option<u32>,
         app: Option<String>,
         abs: Option<bool>,
@@ -136,6 +160,7 @@ pub(crate) enum ActionSpec {
         to: [i32; 2],
         button: Option<MouseButton>,
         duration_ms: Option<u64>,
+        mode: Option<ExecutionMode>,
         monitor: Option<u32>,
         app: Option<String>,
         abs: Option<bool>,
@@ -149,6 +174,7 @@ pub(crate) enum ActionSpec {
     Type {
         value: String,
         delay_ms: Option<u64>,
+        mode: Option<ExecutionMode>,
     },
     Key {
         value: String,
@@ -181,6 +207,24 @@ impl ActionSpec {
             Self::Key { .. } => "key",
             Self::Wait { .. } => "wait",
             Self::Screenshot { .. } => "screenshot",
+        }
+    }
+
+    pub(crate) fn mode(&self) -> Option<ExecutionMode> {
+        match self {
+            Self::Move { mode, .. }
+            | Self::Click { mode, .. }
+            | Self::DoubleClick { mode, .. }
+            | Self::MoveClick { mode, .. }
+            | Self::Hold { mode, .. }
+            | Self::Drag { mode, .. }
+            | Self::Type { mode, .. } => *mode,
+            Self::Focus { .. }
+            | Self::ScrollUp { .. }
+            | Self::ScrollDown { .. }
+            | Self::Key { .. }
+            | Self::Wait { .. }
+            | Self::Screenshot { .. } => None,
         }
     }
 }
@@ -315,7 +359,9 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
                         ));
                     }
                 }
-                ActionSpec::Type { value, delay_ms } => {
+                ActionSpec::Type {
+                    value, delay_ms, ..
+                } => {
                     if value.is_empty() {
                         return Err(format!("{ctx}: text must not be empty"));
                     }
@@ -387,13 +433,15 @@ mod tests {
     fn parses_valid_multi_block_automation() {
         let json = r#"{
             "delay_ms": 120,
+            "mode": "human",
             "automations": [
                 {
                     "monitor": 1,
+                    "mode": "instant",
                     "actions": [
                         { "type": "focus", "value": "0x1A04F2" },
-                        { "type": "move-click", "value": [123, 456], "button": "right" },
-                        { "type": "type", "value": "Hello, World!" },
+                        { "type": "move-click", "value": [123, 456], "button": "right", "mode": "human" },
+                        { "type": "type", "value": "Hello, World!", "mode": "instant" },
                         { "type": "key", "value": "ctrl+enter" },
                         { "type": "wait", "value": 250 }
                     ]
@@ -410,6 +458,16 @@ mod tests {
             ]
         }"#;
         let file = parse_and_validate(json).unwrap();
+        assert_eq!(file.mode, Some(ExecutionMode::Human));
+        assert_eq!(file.automations[0].mode, Some(ExecutionMode::Instant));
+        assert_eq!(
+            file.automations[0].actions[1].mode(),
+            Some(ExecutionMode::Human)
+        );
+        assert_eq!(
+            file.automations[0].actions[2].mode(),
+            Some(ExecutionMode::Instant)
+        );
         assert_eq!(file.automations.len(), 2);
         assert_eq!(file.automations[0].actions.len(), 5);
         assert_eq!(file.automations[1].actions.len(), 4);
@@ -428,6 +486,8 @@ mod tests {
             r#"{ "automations": [{ "actions": [{ "type": "key", "value": "ctrl+nope" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "hold", "value": 0 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "wait", "value": 10, "unknown": 1 }] }] }"#,
+            r#"{ "mode": "turbo", "automations": [{ "actions": [{ "type": "wait", "value": 10 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "type", "value": "hi", "mode": "fast" }] }] }"#,
         ] {
             assert!(parse_and_validate(bad).is_err(), "{bad} should fail");
         }

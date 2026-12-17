@@ -14,7 +14,8 @@ keyboard actions compile cross-platform.
 | `src/runner.rs` | Unified executor for single commands and JSON batches: target resolution (`--monitor`, `--app`, `--abs`, default monitor `1`), relative-to-virtual coordinate translation, inter-action delays, and fail-fast step reporting. |
 | `src/output.rs` | Token-efficient `\|`-delimited tables and compact `OK` messages, plus `--verbose` and `--json` formatters. |
 | `src/cancel.rs` | Shared `CancelFlag` (`Arc<AtomicBool>`) and cancellable sliced sleeping. |
-| `src/input.rs` | Synchronous `InputEngine` with curved moves, clicks, double-clicks, holds, drags, wheel-step scrolling, character-by-character typing, key combos, and guaranteed defensive release on error or cancellation. |
+| `src/input.rs` | Synchronous `InputEngine` supporting `human` (curved moves, natural typing cadence with 5% typo/backspace correction) and `instant` (direct moves, typing without typos that still honors explicit delays) modes, plus clicks, double-clicks, holds, drags, wheel-step scrolling, key combos, and guaranteed defensive release on error or cancellation. |
+| `src/typing.rs` | Zero-dependency SplitMix64 PRNG, QWERTY/ABNT2 keyboard adjacency map, 5% typo selection, and human typing cadence/correction delay helpers. |
 | `src/motion.rs` | Bounded quintic-eased cubic Bezier trajectories and desktop coordinate validation. |
 | `src/system_mouse.rs` | Windows mouse sending `MOUSEEVENTF_VIRTUALDESK` absolute moves across all monitors (including negative coordinates); other platforms use Enigo directly. |
 | `src/native.rs` | Windows `ConsoleCtrlGuard` (`SetConsoleCtrlHandler`) and `HotkeyGuard` (`Ctrl+Alt+F9` emergency stop thread). |

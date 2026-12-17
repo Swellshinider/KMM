@@ -8,9 +8,15 @@ use serde::Serialize;
 use crate::{
     cancel::{CancelFlag, sleep_cancellable},
     motion::{Rect, plan_motion, validate_position},
+    schema::{ExecutionMode, MAX_MOVE_DURATION_MS, MIN_MOVE_DURATION_MS},
+    typing::{
+        DEFAULT_HUMAN_CHAR_DELAY_MS, Rng, human_char_delay, keyboard_neighbors, pick_typo_char,
+        typo_correct_delay, typo_notice_delay,
+    },
 };
 
 pub(crate) const MAX_HOLD_MS: u64 = 30_000;
+const INSTANT_DRAG_SETTLE: Duration = Duration::from_millis(50);
 pub(crate) const MAX_SCROLL_STEPS: i32 = 100;
 pub(crate) const MAX_TYPE_CHARS: usize = 10_000;
 pub(crate) const MAX_CHAR_DELAY_MS: u64 = 5_000;
@@ -237,14 +243,32 @@ struct MouseContext {
     start: (i32, i32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TypeStats {
+    pub chars: usize,
+    pub typos: usize,
+}
+
 /// Synchronous, cancellable input engine shared by single commands and batch runs.
 pub(crate) struct InputEngine<M: Desktop> {
     mouse: M,
+    rng: Rng,
 }
 
 impl<M: Desktop> InputEngine<M> {
     pub(crate) fn new(mouse: M) -> Self {
-        Self { mouse }
+        Self {
+            mouse,
+            rng: Rng::from_entropy(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_seed(mouse: M, seed: u64) -> Self {
+        Self {
+            mouse,
+            rng: Rng::from_seed(seed),
+        }
     }
 
     fn read_context(&self) -> Result<MouseContext, String> {
@@ -303,6 +327,7 @@ impl<M: Desktop> InputEngine<M> {
         x: i32,
         y: i32,
         duration_ms: Option<u64>,
+        mode: ExecutionMode,
         cancel: &CancelFlag,
     ) -> Result<Position, String> {
         check_cancel(cancel)?;
@@ -313,8 +338,40 @@ impl<M: Desktop> InputEngine<M> {
         } = self.read_context()?;
         self.ensure_on_screen(start, desktop, "Cursor")?;
         self.ensure_on_screen((x, y), desktop, "Position")?;
-        self.move_along_curve(start, (x, y), desktop, duration_ms, cancel)?;
+        self.move_to_target(start, (x, y), desktop, duration_ms, mode, cancel)?;
         self.current_position(display, desktop)
+    }
+
+    fn move_to_target(
+        &mut self,
+        start: (i32, i32),
+        target: (i32, i32),
+        desktop: Rect,
+        duration_ms: Option<u64>,
+        mode: ExecutionMode,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        if duration_ms
+            .is_some_and(|ms| !(MIN_MOVE_DURATION_MS..=MAX_MOVE_DURATION_MS).contains(&ms))
+        {
+            return Err(format!(
+                "Duration must be between {MIN_MOVE_DURATION_MS} and {MAX_MOVE_DURATION_MS} milliseconds"
+            ));
+        }
+        if start == target {
+            return Ok(());
+        }
+        match mode {
+            ExecutionMode::Human => {
+                self.move_along_curve(start, target, desktop, duration_ms, cancel)
+            }
+            ExecutionMode::Instant => {
+                check_cancel(cancel)?;
+                self.mouse
+                    .move_mouse(target.0, target.1, Coordinate::Abs)
+                    .map_err(|e| e.to_string())
+            }
+        }
     }
 
     fn move_along_curve(
@@ -451,6 +508,7 @@ impl<M: Desktop> InputEngine<M> {
         to: (i32, i32),
         button: Button,
         duration_ms: Option<u64>,
+        mode: ExecutionMode,
         cancel: &CancelFlag,
     ) -> Result<Position, String> {
         check_cancel(cancel)?;
@@ -462,11 +520,11 @@ impl<M: Desktop> InputEngine<M> {
         self.ensure_on_screen(start, desktop, "Cursor")?;
         self.ensure_on_screen(from, desktop, "Drag start")?;
         self.ensure_on_screen(to, desktop, "Drag end")?;
-        self.move_along_curve(start, from, desktop, None, cancel)?;
+        self.move_to_target(start, from, desktop, None, mode, cancel)?;
         check_cancel(cancel)?;
         let pressed = self.mouse.button(button, Direction::Press);
         let drag_result = if pressed.is_ok() {
-            self.move_along_curve(from, to, desktop, duration_ms, cancel)
+            self.drag_motion(from, to, desktop, duration_ms, mode, cancel)
         } else {
             Ok(())
         };
@@ -475,6 +533,27 @@ impl<M: Desktop> InputEngine<M> {
         drag_result?;
         released?;
         self.current_position(display, desktop)
+    }
+
+    /// Moves with the button held. A single jump with no pause is dropped by apps and the
+    /// shell (e.g. window title bars), so `instant` mode lets the press and the move settle.
+    fn drag_motion(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        desktop: Rect,
+        duration_ms: Option<u64>,
+        mode: ExecutionMode,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        if mode == ExecutionMode::Instant {
+            sleep_cancellable(INSTANT_DRAG_SETTLE, cancel)?;
+        }
+        self.move_to_target(from, to, desktop, duration_ms, mode, cancel)?;
+        if mode == ExecutionMode::Instant {
+            sleep_cancellable(INSTANT_DRAG_SETTLE, cancel)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn scroll(
@@ -513,36 +592,92 @@ impl<M: Desktop> InputEngine<M> {
     pub(crate) fn type_text(
         &mut self,
         text: &str,
-        char_delay_ms: u64,
+        char_delay_ms: Option<u64>,
+        mode: ExecutionMode,
         cancel: &CancelFlag,
-    ) -> Result<(), String> {
+    ) -> Result<TypeStats, String> {
         if text.is_empty() {
             return Err("Text must not be empty".into());
         }
-        if text.chars().count() > MAX_TYPE_CHARS {
+        let count = text.chars().count();
+        if count > MAX_TYPE_CHARS {
             return Err(format!("Text exceeds {MAX_TYPE_CHARS} characters"));
         }
         if text.chars().any(char::is_control) {
             return Err("Text must not contain control characters".into());
         }
-        if char_delay_ms > MAX_CHAR_DELAY_MS {
+        if let Some(ms) = char_delay_ms
+            && ms > MAX_CHAR_DELAY_MS
+        {
             return Err(format!(
                 "Character delay must be at most {MAX_CHAR_DELAY_MS} milliseconds"
             ));
         }
+
         let mut buffer = [0u8; 4];
-        let delay = Duration::from_millis(char_delay_ms);
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
-            check_cancel(cancel)?;
-            self.mouse
-                .text(c.encode_utf8(&mut buffer))
-                .map_err(|e| e.to_string())?;
-            if char_delay_ms > 0 && chars.peek().is_some() {
-                sleep_cancellable(delay, cancel)?;
+        match mode {
+            ExecutionMode::Instant => {
+                // Fixed (no jitter) delay between characters; 0 ms unless explicitly set.
+                let delay = Duration::from_millis(char_delay_ms.unwrap_or(0));
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    check_cancel(cancel)?;
+                    self.mouse
+                        .text(c.encode_utf8(&mut buffer))
+                        .map_err(|e| e.to_string())?;
+                    if !delay.is_zero() && chars.peek().is_some() {
+                        sleep_cancellable(delay, cancel)?;
+                    }
+                }
+                Ok(TypeStats {
+                    chars: count,
+                    typos: 0,
+                })
+            }
+            ExecutionMode::Human => {
+                let base_ms = char_delay_ms.unwrap_or(DEFAULT_HUMAN_CHAR_DELAY_MS);
+                let mut typos = 0usize;
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    check_cancel(cancel)?;
+                    if keyboard_neighbors(c).is_some()
+                        && self.rng.should_typo()
+                        && let Some(wrong) = pick_typo_char(c, &mut self.rng)
+                    {
+                        self.mouse
+                            .text(wrong.encode_utf8(&mut buffer))
+                            .map_err(|e| e.to_string())?;
+                        typos += 1;
+                        let notice = typo_notice_delay(base_ms, &mut self.rng);
+                        if !notice.is_zero() {
+                            sleep_cancellable(notice, cancel)?;
+                        }
+                        check_cancel(cancel)?;
+                        self.mouse
+                            .key(Key::Backspace, Direction::Click)
+                            .map_err(|e| e.to_string())?;
+                        let correct = typo_correct_delay(base_ms, &mut self.rng);
+                        if !correct.is_zero() {
+                            sleep_cancellable(correct, cancel)?;
+                        }
+                        check_cancel(cancel)?;
+                    }
+                    self.mouse
+                        .text(c.encode_utf8(&mut buffer))
+                        .map_err(|e| e.to_string())?;
+                    if chars.peek().is_some() {
+                        let delay = human_char_delay(base_ms, c, &mut self.rng);
+                        if !delay.is_zero() {
+                            sleep_cancellable(delay, cancel)?;
+                        }
+                    }
+                }
+                Ok(TypeStats {
+                    chars: count,
+                    typos,
+                })
             }
         }
-        Ok(())
     }
 
     pub(crate) fn key_combo(

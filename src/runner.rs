@@ -10,9 +10,10 @@ use crate::{
     cancel::{CancelFlag, sleep_cancellable},
     input::{Desktop, InputEngine, parse_key_combo},
     schema::{
-        ActionSpec, AutomationFile, CropSpec, MAX_DELAY_MS, MAX_WAIT_MS, MouseButton,
-        normalize_app_id,
+        ActionSpec, AutomationFile, CropSpec, ExecutionMode, MAX_DELAY_MS, MAX_WAIT_MS,
+        MouseButton, normalize_app_id,
     },
+    typing::DEFAULT_HUMAN_CHAR_DELAY_MS,
 };
 
 pub(crate) const DEFAULT_BATCH_DELAY_MS: u64 = 50;
@@ -339,10 +340,11 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         &mut self,
         action: &ActionSpec,
         base_target: &Target,
+        base_mode: ExecutionMode,
         cancel: &CancelFlag,
     ) -> Result<StepTrace, RunError> {
         let started = Instant::now();
-        let res = self.exec_action(action, base_target, cancel);
+        let res = self.exec_action(action, base_target, base_mode, cancel);
         match res {
             Ok((compact, verbose)) => Ok(StepTrace {
                 action: action.name().into(),
@@ -361,8 +363,10 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         &mut self,
         action: &ActionSpec,
         base_target: &Target,
+        base_mode: ExecutionMode,
         cancel: &CancelFlag,
     ) -> Result<(String, String), String> {
+        let effective_mode = action.mode().unwrap_or(base_mode);
         match action {
             ActionSpec::Focus { value } => {
                 let id = self.backend.focus_app(value, cancel)?;
@@ -374,16 +378,23 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 app,
                 abs,
+                ..
             } => {
                 let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
                     .unwrap_or_else(|| base_target.clone());
                 let (vx, vy, label) = self.resolve_point(*value, &effective)?;
-                let pos = self.input.move_to(vx, vy, *duration_ms, cancel)?;
+                let pos = self
+                    .input
+                    .move_to(vx, vy, *duration_ms, effective_mode, cancel)?;
                 Ok((
                     format!("OK moved {},{}", value[0], value[1]),
                     format!(
-                        "move {},{} -> virtual={},{} ({label})",
-                        value[0], value[1], pos.x, pos.y
+                        "move {},{} -> virtual={},{} ({label}, mode={})",
+                        value[0],
+                        value[1],
+                        pos.x,
+                        pos.y,
+                        effective_mode.as_str()
                     ),
                 ))
             }
@@ -393,19 +404,25 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 app,
                 abs,
+                ..
             } => {
                 let btn: Button = button.unwrap_or(MouseButton::Left).into();
                 if let Some(pt) = value {
                     let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
                         .unwrap_or_else(|| base_target.clone());
                     let (vx, vy, label) = self.resolve_point(*pt, &effective)?;
-                    self.input.move_to(vx, vy, None, cancel)?;
+                    self.input.move_to(vx, vy, None, effective_mode, cancel)?;
                     let pos = self.input.click(btn, cancel)?;
                     Ok((
                         format!("OK clicked {},{}", pt[0], pt[1]),
                         format!(
-                            "click {:?} {},{} -> virtual={},{} ({label})",
-                            btn, pt[0], pt[1], pos.x, pos.y
+                            "click {:?} {},{} -> virtual={},{} ({label}, mode={})",
+                            btn,
+                            pt[0],
+                            pt[1],
+                            pos.x,
+                            pos.y,
+                            effective_mode.as_str()
                         ),
                     ))
                 } else {
@@ -422,19 +439,25 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 app,
                 abs,
+                ..
             } => {
                 let btn: Button = button.unwrap_or(MouseButton::Left).into();
                 if let Some(pt) = value {
                     let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
                         .unwrap_or_else(|| base_target.clone());
                     let (vx, vy, label) = self.resolve_point(*pt, &effective)?;
-                    self.input.move_to(vx, vy, None, cancel)?;
+                    self.input.move_to(vx, vy, None, effective_mode, cancel)?;
                     let pos = self.input.double_click(btn, cancel)?;
                     Ok((
                         format!("OK double-clicked {},{}", pt[0], pt[1]),
                         format!(
-                            "double-click {:?} {},{} -> virtual={},{} ({label})",
-                            btn, pt[0], pt[1], pos.x, pos.y
+                            "double-click {:?} {},{} -> virtual={},{} ({label}, mode={})",
+                            btn,
+                            pt[0],
+                            pt[1],
+                            pos.x,
+                            pos.y,
+                            effective_mode.as_str()
                         ),
                     ))
                 } else {
@@ -453,6 +476,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 app,
                 abs,
+                ..
             } => {
                 let btn: Button = button.unwrap_or(MouseButton::Left).into();
                 let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
@@ -461,7 +485,8 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 if delay_ms.is_some_and(|ms| ms > MAX_DELAY_MS) {
                     return Err(format!("Delay must be <= {MAX_DELAY_MS} ms"));
                 }
-                self.input.move_to(vx, vy, *duration_ms, cancel)?;
+                self.input
+                    .move_to(vx, vy, *duration_ms, effective_mode, cancel)?;
                 if let Some(ms) = delay_ms {
                     sleep_cancellable(Duration::from_millis(*ms), cancel)?;
                 }
@@ -469,8 +494,13 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 Ok((
                     format!("OK move-clicked {},{}", value[0], value[1]),
                     format!(
-                        "move-click {:?} {},{} -> virtual={},{} ({label})",
-                        btn, value[0], value[1], pos.x, pos.y
+                        "move-click {:?} {},{} -> virtual={},{} ({label}, mode={})",
+                        btn,
+                        value[0],
+                        value[1],
+                        pos.x,
+                        pos.y,
+                        effective_mode.as_str()
                     ),
                 ))
             }
@@ -481,14 +511,20 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 app,
                 abs,
+                ..
             } => {
                 let btn: Button = button.unwrap_or(MouseButton::Left).into();
                 let suffix = if let Some(pt) = at {
                     let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
                         .unwrap_or_else(|| base_target.clone());
                     let (vx, vy, label) = self.resolve_point(*pt, &effective)?;
-                    self.input.move_to(vx, vy, None, cancel)?;
-                    format!(" at {},{} ({label})", pt[0], pt[1])
+                    self.input.move_to(vx, vy, None, effective_mode, cancel)?;
+                    format!(
+                        " at {},{} ({label}, mode={})",
+                        pt[0],
+                        pt[1],
+                        effective_mode.as_str()
+                    )
                 } else {
                     String::new()
                 };
@@ -509,20 +545,33 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 app,
                 abs,
+                ..
             } => {
                 let btn: Button = button.unwrap_or(MouseButton::Left).into();
                 let effective = Target::from_optional(*monitor, app.as_deref(), *abs)
                     .unwrap_or_else(|| base_target.clone());
                 let (fx, fy, label) = self.resolve_point(*from, &effective)?;
                 let (tx, ty, _) = self.resolve_point(*to, &effective)?;
-                let pos = self
-                    .input
-                    .drag((fx, fy), (tx, ty), btn, *duration_ms, cancel)?;
+                let pos = self.input.drag(
+                    (fx, fy),
+                    (tx, ty),
+                    btn,
+                    *duration_ms,
+                    effective_mode,
+                    cancel,
+                )?;
                 Ok((
                     format!("OK dragged {},{}->{},{}", from[0], from[1], to[0], to[1]),
                     format!(
-                        "drag {:?} {},{}->{},{} -> virtual={},{} ({label})",
-                        btn, from[0], from[1], to[0], to[1], pos.x, pos.y
+                        "drag {:?} {},{}->{},{} -> virtual={},{} ({label}, mode={})",
+                        btn,
+                        from[0],
+                        from[1],
+                        to[0],
+                        to[1],
+                        pos.x,
+                        pos.y,
+                        effective_mode.as_str()
                     ),
                 ))
             }
@@ -543,14 +592,27 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                     format!("scroll-down {value} steps"),
                 ))
             }
-            ActionSpec::Type { value, delay_ms } => {
-                let delay = delay_ms.unwrap_or(0);
-                self.input.type_text(value, delay, cancel)?;
-                let count = value.chars().count();
-                Ok((
-                    format!("OK typed {count} chars"),
-                    format!("type {count} chars (char_delay={delay}ms)"),
-                ))
+            ActionSpec::Type {
+                value, delay_ms, ..
+            } => {
+                let stats = self
+                    .input
+                    .type_text(value, *delay_ms, effective_mode, cancel)?;
+                let verbose = match effective_mode {
+                    ExecutionMode::Instant => format!(
+                        "type {} chars (mode=instant, char_delay={}ms)",
+                        stats.chars,
+                        delay_ms.unwrap_or(0)
+                    ),
+                    ExecutionMode::Human => {
+                        let base = delay_ms.unwrap_or(DEFAULT_HUMAN_CHAR_DELAY_MS);
+                        format!(
+                            "type {} chars (mode=human, char_delay=~{base}ms, typos={})",
+                            stats.chars, stats.typos
+                        )
+                    }
+                };
+                Ok((format!("OK typed {} chars", stats.chars), verbose))
             }
             ActionSpec::Key { value } => {
                 let combo = parse_key_combo(value)?;
@@ -607,17 +669,20 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         file: &AutomationFile,
         cli_target: &Target,
         cli_delay_ms: Option<u64>,
+        cli_mode: Option<ExecutionMode>,
         cancel: &CancelFlag,
     ) -> Result<RunSummary, RunError> {
         let total: usize = file.automations.iter().map(|b| b.actions.len()).sum();
         let started = Instant::now();
         let mut steps = Vec::with_capacity(total);
         let mut global_step = 0usize;
+        let file_mode = file.mode.or(cli_mode).unwrap_or_default();
 
         for block in &file.automations {
             let block_target =
                 Target::from_optional(block.monitor, block.app.as_deref(), block.abs)
                     .unwrap_or_else(|| cli_target.clone());
+            let block_mode = block.mode.unwrap_or(file_mode);
             let delay_ms = block
                 .delay_ms
                 .or(file.delay_ms)
@@ -636,7 +701,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                         cancelled: true,
                     });
                 }
-                match self.run_action(action, &block_target, cancel) {
+                match self.run_action(action, &block_target, block_mode, cancel) {
                     Ok(trace) => steps.push(trace),
                     Err(err) => {
                         return Err(RunError {
@@ -825,12 +890,18 @@ mod tests {
         let move_mon2 = ActionSpec::Move {
             value: [100, 50],
             duration_ms: Some(100),
+            mode: None,
             monitor: None,
             app: None,
             abs: None,
         };
         runner
-            .run_action(&move_mon2, &Target::Monitor(2), &cancel)
+            .run_action(
+                &move_mon2,
+                &Target::Monitor(2),
+                ExecutionMode::Human,
+                &cancel,
+            )
             .unwrap();
         assert_eq!(state.lock().unwrap().position, (-980, 50));
 
@@ -838,12 +909,18 @@ mod tests {
         let move_app = ActionSpec::Move {
             value: [10, 20],
             duration_ms: Some(100),
+            mode: None,
             monitor: None,
             app: None,
             abs: None,
         };
         runner
-            .run_action(&move_app, &Target::App("1a04f2".into()), &cancel)
+            .run_action(
+                &move_app,
+                &Target::App("1a04f2".into()),
+                ExecutionMode::Human,
+                &cancel,
+            )
             .unwrap();
         assert_eq!(state.lock().unwrap().position, (-970, 220));
 
@@ -851,12 +928,18 @@ mod tests {
         let bad = ActionSpec::Move {
             value: [800, 20],
             duration_ms: Some(100),
+            mode: None,
             monitor: None,
             app: None,
             abs: None,
         };
         let err = runner
-            .run_action(&bad, &Target::App("1a04f2".into()), &cancel)
+            .run_action(
+                &bad,
+                &Target::App("1a04f2".into()),
+                ExecutionMode::Human,
+                &cancel,
+            )
             .unwrap_err();
         assert!(err.message.contains("outside app:1a04f2"));
         assert_eq!(state.lock().unwrap().position, (-970, 220));
@@ -867,6 +950,7 @@ mod tests {
         let (mut runner, state) = setup();
         let json = r#"{
             "delay_ms": 0,
+            "mode": "instant",
             "automations": [
                 {
                     "app": "1a04f2",
@@ -887,7 +971,13 @@ mod tests {
         }"#;
         let file = parse_and_validate(json).unwrap();
         let err = runner
-            .run_automation(&file, &Target::DefaultPrimary, Some(0), &CancelFlag::new())
+            .run_automation(
+                &file,
+                &Target::DefaultPrimary,
+                Some(0),
+                None,
+                &CancelFlag::new(),
+            )
             .unwrap_err();
         assert!(err.message.starts_with("step 4/5 (click):"));
         assert!(!err.cancelled);
@@ -895,5 +985,78 @@ mod tests {
         assert!(events.contains(&Event::Text("h".into())));
         assert!(events.contains(&Event::Text("i".into())));
         assert!(!events.contains(&Event::Text("n".into())));
+    }
+
+    #[test]
+    fn mode_precedence_and_instant_mode_preserves_inter_action_delay() {
+        let (mut runner, state) = setup();
+        let json = r#"{
+            "delay_ms": 40,
+            "mode": "instant",
+            "automations": [
+                {
+                    "monitor": 1,
+                    "actions": [
+                        { "type": "move", "value": [300, 300] },
+                        { "type": "type", "value": "fast" }
+                    ]
+                },
+                {
+                    "monitor": 1,
+                    "mode": "human",
+                    "actions": [
+                        { "type": "move", "value": [500, 500], "duration_ms": 100 },
+                        { "type": "move", "value": [600, 600], "mode": "instant" }
+                    ]
+                }
+            ]
+        }"#;
+        let file = parse_and_validate(json).unwrap();
+        let summary = runner
+            .run_automation(
+                &file,
+                &Target::DefaultPrimary,
+                None,
+                Some(ExecutionMode::Human),
+                &CancelFlag::new(),
+            )
+            .unwrap();
+        assert_eq!(summary.completed, 4);
+        assert!(summary.steps[0].verbose.contains("mode=instant"));
+        assert!(summary.steps[1].verbose.contains("mode=instant"));
+        assert!(summary.steps[2].verbose.contains("mode=human"));
+        assert!(summary.steps[3].verbose.contains("mode=instant"));
+        // 3 inter-action gaps of 40ms + 100ms human move => well over 180ms.
+        assert!(
+            summary.elapsed_ms >= 180,
+            "expected inter-action delays to be preserved, got {}ms",
+            summary.elapsed_ms
+        );
+
+        let events = state.lock().unwrap().events.clone();
+        // Step 1 (instant move to 300,300) is the very first event.
+        assert_eq!(events[0], Event::Move(300, 300));
+        // Step 2 (instant type "fast") immediately follows with no typos/backspaces.
+        assert_eq!(
+            &events[1..5],
+            &[
+                Event::Text("f".into()),
+                Event::Text("a".into()),
+                Event::Text("s".into()),
+                Event::Text("t".into()),
+            ]
+        );
+        // Step 3 (human move to 500,500) produces multiple intermediate Move events,
+        // and Step 4 (action-level instant override to 600,600) is a single trailing Move.
+        let moves_after_type: Vec<(i32, i32)> = events[5..]
+            .iter()
+            .map(|e| match *e {
+                Event::Move(x, y) => (x, y),
+                ref other => panic!("expected Move, got {other:?}"),
+            })
+            .collect();
+        assert!(moves_after_type.len() > 3);
+        assert_eq!(moves_after_type[moves_after_type.len() - 2], (500, 500));
+        assert_eq!(moves_after_type[moves_after_type.len() - 1], (600, 600));
     }
 }

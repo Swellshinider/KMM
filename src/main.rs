@@ -13,6 +13,7 @@ mod runner;
 mod schema;
 #[cfg(windows)]
 mod system_mouse;
+mod typing;
 
 #[cfg(test)]
 mod test_support;
@@ -109,6 +110,8 @@ fn start_emergency_hotkey(cancel: &CancelFlag) -> Option<native::HotkeyGuard> {
 }
 
 fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<String, RunError> {
+    let cli_exec_mode = command.cli_mode();
+    let exec_mode = cli_exec_mode.unwrap_or_default();
     match command {
         Command::Actions => Ok(output::ACTIONS_TABLE.to_string()),
 
@@ -263,18 +266,20 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             point,
             target,
             duration,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::Move {
                 value: point.as_array(),
                 duration_ms: duration,
+                mode: None,
                 monitor: None,
                 app: None,
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -282,18 +287,20 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             point,
             target,
             button,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::Click {
                 value: point.map(|p| p.as_array()),
                 button: Some(button.button()),
+                mode: None,
                 monitor: None,
                 app: None,
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -301,18 +308,20 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             point,
             target,
             button,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::DoubleClick {
                 value: point.map(|p| p.as_array()),
                 button: Some(button.button()),
+                mode: None,
                 monitor: None,
                 app: None,
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -322,6 +331,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             button,
             duration,
             delay,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -330,12 +340,13 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 button: Some(button.button()),
                 duration_ms: duration,
                 delay_ms: delay,
+                mode: None,
                 monitor: None,
                 app: None,
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -344,6 +355,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             point,
             target,
             button,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -351,12 +363,13 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 value: ms,
                 at: point.map(|p| p.as_array()),
                 button: Some(button.button()),
+                mode: None,
                 monitor: None,
                 app: None,
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -366,6 +379,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             target,
             button,
             duration,
+            ..
         } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
@@ -374,12 +388,13 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 to: to.as_array(),
                 button: Some(button.button()),
                 duration_ms: duration,
+                mode: None,
                 monitor: None,
                 app: None,
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &target.into_target(), cancel)?;
+            let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -388,7 +403,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::ScrollUp { value: steps };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -397,19 +412,20 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::ScrollDown { value: steps };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
-        Command::Type { text, delay } => {
+        Command::Type { text, delay, .. } => {
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::Type {
                 value: text,
-                delay_ms: Some(delay),
+                delay_ms: delay,
+                mode: None,
             };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -418,7 +434,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             let _hotkey = start_emergency_hotkey(cancel);
             let action = ActionSpec::Key { value: combo };
             let mut runner = make_runner(cancel)?;
-            let trace = runner.run_action(&action, &Target::DefaultPrimary, cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
@@ -426,13 +442,20 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             file,
             target,
             delay,
+            ..
         } => {
             let raw = read_automation_input(&file, cancel).map_err(|e| plain_err(e, cancel))?;
             let parsed = parse_and_validate(&raw).map_err(|e| plain_err(e, cancel))?;
             #[cfg(windows)]
             let _hotkey = start_emergency_hotkey(cancel);
             let mut runner = make_runner(cancel)?;
-            let summary = runner.run_automation(&parsed, &target.into_target(), delay, cancel)?;
+            let summary = runner.run_automation(
+                &parsed,
+                &target.into_target(),
+                delay,
+                cli_exec_mode,
+                cancel,
+            )?;
             output::format_run(&summary, mode).map_err(|e| plain_err(e, cancel))
         }
     }
