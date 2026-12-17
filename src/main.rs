@@ -249,8 +249,12 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 let pruned = if let Some(cfg) = managed_cfg
                     && !no_cleanup
                 {
-                    let (removed, warnings) =
-                        screenshots::auto_prune_best_effort(&cfg.dir, cfg.policy, &resolved_path);
+                    let (removed, warnings) = screenshots::auto_prune_best_effort(
+                        &cfg.dir,
+                        cfg.policy,
+                        &resolved_path,
+                        cancel,
+                    );
                     for warning in warnings {
                         eprintln!("WARN: {warning}");
                     }
@@ -292,7 +296,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 let _ = all;
                 CleanMode::All
             };
-            let report = screenshots::clean_managed_dir(&cfg.dir, clean_mode, dry_run)
+            let report = screenshots::clean_managed_dir(&cfg.dir, clean_mode, dry_run, cancel)
                 .map_err(|e| plain_err(e, cancel))?;
             output::format_clean(&report, mode).map_err(|e| plain_err(e, cancel))
         }
@@ -300,8 +304,8 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => {
                 let cfg = screenshots::load_effective_config().map_err(|e| plain_err(e, cancel))?;
-                let usage =
-                    screenshots::managed_dir_usage(&cfg.dir).map_err(|e| plain_err(e, cancel))?;
+                let usage = screenshots::managed_dir_usage(&cfg.dir, cancel)
+                    .map_err(|e| plain_err(e, cancel))?;
                 output::format_config_show(&cfg, &usage, mode).map_err(|e| plain_err(e, cancel))
             }
             ConfigCommand::Set {

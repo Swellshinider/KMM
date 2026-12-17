@@ -62,15 +62,15 @@ kmm config [show | set [--max-age <dur|off>] [--max-files <n|off>] [--max-size <
 
 - `focus` restores minimized windows and verifies foreground activation within 2 seconds; Windows privilege or foreground-lock denials are reported as errors.
 - `screenshot` captures via Windows Graphics Capture (including covered windows without changing focus) and writes PNG at 1:1 native resolution by default.
-  - When `-o` is **provided**, the file is user-owned and never touched by KMM cleanup (`--no-cleanup` conflicts with `-o`).
-  - When `-o` is **omitted**, KMM saves a uniquely named `kmm-*.png` file inside its managed directory (`<temp>/kmm/screenshots` by default), prints the full path, and opportunistically auto-prunes older `kmm-*.png` files according to the effective retention policy (never removing the file just written, and never touching non-`kmm-*.png` files or symlinks). Pass `--no-cleanup` to skip auto-prune on a single capture.
+  - When `-o` is **provided**, the file is user-owned and never auto-pruned (`--no-cleanup` conflicts with `-o`; avoid saving `kmm-*.png` directly inside the managed directory if you want `kmm clean` never to match it).
+  - When `-o` is **omitted**, KMM saves a uniquely named `kmm-*.png` file inside its managed directory (`%TEMP%\kmm\screenshots` on Windows, `$TMPDIR/kmm/screenshots` on macOS, or `$XDG_RUNTIME_DIR`/`$XDG_CACHE_HOME`/`~/.cache` `kmm/screenshots` on Linux), prints the full path, and opportunistically auto-prunes older `kmm-*.png` files according to the effective retention policy (never removing the file just written, and never following symlinks). Pass `--no-cleanup` to skip auto-prune on a single capture.
 - `clean` removes KMM-managed `kmm-*.png` files from the managed directory:
   - `kmm clean` (or `kmm clean --all`) deletes all managed screenshots.
   - `kmm clean --policy` applies the effective configured retention policy without taking a screenshot.
   - `--older-than <dur>` (e.g. `30m`, `24h`, `7d`), `--keep <n>`, and `--max-size <size>` (e.g. `50MB`, `200MiB`, `1GB`) can be combined to prune oldest managed files first.
   - `--dry-run` previews matching files and bytes without deleting anything.
 - `config` manages screenshot retention preferences persisted in `%LOCALAPPDATA%\kmm\config.json` (Windows) or `$XDG_CONFIG_HOME/kmm/config.json` / `~/.config/kmm/config.json` (Unix):
-  - Defaults: `max_age=1d` (24h), `max_files=50`, `max_size=200MiB`, `dir=<temp>/kmm/screenshots`.
+  - Defaults: `max_age=1d` (24h), `max_files=50`, `max_size=200MiB`, and a per-user default managed directory. Relative `--dir` paths are resolved to absolute paths when persisted.
   - Pass `off` (or `none`) to disable an individual limit (e.g. `kmm config set --max-age off`); pass `--dir default` to restore the default temp directory.
   - Precedence: environment variables (`KMM_SCREENSHOT_DIR`, `KMM_SCREENSHOT_MAX_AGE`, `KMM_SCREENSHOT_MAX_FILES`, `KMM_SCREENSHOT_MAX_SIZE`, `KMM_CONFIG_PATH`) > saved `config.json` > built-in defaults.
 

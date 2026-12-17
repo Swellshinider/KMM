@@ -633,27 +633,39 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 crop,
                 max_size,
             } => {
-                enum ResolvedCaptureTarget<'a> {
-                    App(&'a str),
+                enum ResolvedCaptureTarget {
+                    App(String),
                     Monitor(u32),
                 }
                 let capture_target = if let Some(app_id) = app.as_deref() {
-                    ResolvedCaptureTarget::App(app_id)
+                    ResolvedCaptureTarget::App(normalize_app_id(app_id)?)
                 } else if let Some(mon_id) = *monitor {
                     ResolvedCaptureTarget::Monitor(mon_id)
                 } else {
                     match base_target {
-                        Target::App(app_id) => ResolvedCaptureTarget::App(app_id.as_str()),
+                        Target::App(app_id) => {
+                            ResolvedCaptureTarget::App(normalize_app_id(app_id)?)
+                        }
                         Target::Monitor(mon_id) => ResolvedCaptureTarget::Monitor(*mon_id),
                         Target::DefaultPrimary | Target::Abs => ResolvedCaptureTarget::Monitor(1),
                     }
                 };
 
+                // Validate target & platform support before creating any managed directory on disk.
+                match &capture_target {
+                    ResolvedCaptureTarget::App(app_id) => {
+                        self.backend.resolve_app(app_id)?;
+                    }
+                    ResolvedCaptureTarget::Monitor(mon_id) => {
+                        self.backend.resolve_monitor(*mon_id)?;
+                    }
+                }
+
                 let (path_buf, managed_cfg) = if let Some(explicit) = output {
                     (std::path::PathBuf::from(explicit), None)
                 } else {
                     let cfg = crate::screenshots::load_effective_config()?;
-                    let slug = match capture_target {
+                    let slug = match &capture_target {
                         ResolvedCaptureTarget::App(id) => format!("app-{id}"),
                         ResolvedCaptureTarget::Monitor(id) => format!("mon-{id}"),
                     };
@@ -661,20 +673,21 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                     (allocated, Some(cfg))
                 };
 
-                let result = match capture_target {
+                let result = match &capture_target {
                     ResolvedCaptureTarget::App(app_id) => self
                         .backend
                         .screenshot_app(app_id, &path_buf, *crop, *max_size, cancel)?,
                     ResolvedCaptureTarget::Monitor(mon_id) => self
                         .backend
-                        .screenshot_monitor(mon_id, &path_buf, *crop, *max_size, cancel)?,
+                        .screenshot_monitor(*mon_id, &path_buf, *crop, *max_size, cancel)?,
                 };
 
                 let pruned_suffix = if let Some(cfg) = managed_cfg
                     && path_buf.exists()
                 {
-                    let (removed, warnings) =
-                        crate::screenshots::auto_prune_best_effort(&cfg.dir, cfg.policy, &path_buf);
+                    let (removed, warnings) = crate::screenshots::auto_prune_best_effort(
+                        &cfg.dir, cfg.policy, &path_buf, cancel,
+                    );
                     for warning in warnings {
                         eprintln!("WARN: {warning}");
                     }
@@ -1092,5 +1105,48 @@ mod tests {
         assert!(moves_after_type.len() > 3);
         assert_eq!(moves_after_type[moves_after_type.len() - 2], (500, 500));
         assert_eq!(moves_after_type[moves_after_type.len() - 1], (600, 600));
+    }
+
+    #[test]
+    fn screenshot_action_normalizes_hex_app_id_and_validates_target_before_capture() {
+        let (mut runner, _) = setup();
+        let cancel = CancelFlag::new();
+
+        // Explicit output with uppercase 0x-prefixed app ID normalizes to app:1a04f2.
+        let action = ActionSpec::Screenshot {
+            output: Some("explicit.png".into()),
+            app: Some("0x1A04F2".into()),
+            monitor: None,
+            crop: None,
+            max_size: None,
+        };
+        let trace = runner
+            .run_action(
+                &action,
+                &Target::DefaultPrimary,
+                ExecutionMode::Human,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(trace.compact, "OK explicit.png 800x600");
+        assert!(trace.verbose.contains("(app:1a04f2)"));
+
+        // Non-existent target fails fast even when output is omitted.
+        let missing = ActionSpec::Screenshot {
+            output: None,
+            app: Some("deadbeef".into()),
+            monitor: None,
+            crop: None,
+            max_size: None,
+        };
+        let err = runner
+            .run_action(
+                &missing,
+                &Target::DefaultPrimary,
+                ExecutionMode::Human,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("Window deadbeef not found"));
     }
 }

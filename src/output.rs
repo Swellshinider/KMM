@@ -405,8 +405,18 @@ pub(crate) fn format_config_updated(
     cfg: &EffectiveConfig,
     mode: OutputMode,
 ) -> Result<String, String> {
+    let dir_part = if cfg.dir_source != ConfigSource::Default {
+        format!(", dir={}", cfg.dir.display())
+    } else {
+        String::new()
+    };
+    let env_note = if cfg.has_env_override() {
+        " [env override active]"
+    } else {
+        ""
+    };
     let summary = format!(
-        "OK config updated (max_age={}, max_files={}, max_size={})",
+        "OK config updated (max_age={}, max_files={}, max_size={}{dir_part}){env_note}",
         format_opt_age(cfg.policy.max_age_secs),
         format_opt_files(cfg.policy.max_files),
         format_opt_size(cfg.policy.max_bytes),
@@ -571,5 +581,102 @@ mod tests {
         let compact = format_apps(&windows, Some(1), OutputMode::Compact).unwrap();
         assert!(compact.contains("309e4|Scratch|minimized|199x34"));
         assert!(!compact.contains("-32000"));
+    }
+
+    #[test]
+    fn formats_clean_and_config_outputs_in_all_modes() {
+        let report = CleanReport {
+            dir: "/tmp/shots".into(),
+            dry_run: true,
+            removed_files: 1,
+            removed_bytes: 2_048,
+            remaining_files: 2,
+            remaining_bytes: 4_096,
+            files: vec![crate::screenshots::CleanFileEntry {
+                path: "/tmp/shots/kmm-1.png".into(),
+                bytes: 2_048,
+                age_secs: 120,
+            }],
+        };
+        assert_eq!(
+            format_clean(&report, OutputMode::Compact).unwrap(),
+            "OK would clean 1 file (2KiB)"
+        );
+        let verbose = format_clean(&report, OutputMode::Verbose).unwrap();
+        assert!(verbose.contains("would remove /tmp/shots/kmm-1.png (2KiB, age=2m)"));
+        assert!(verbose.contains("remaining=2 (4KiB)"));
+        let json = format_clean(&report, OutputMode::Json).unwrap();
+        assert!(json.contains("\"dry_run\":true"));
+        assert!(json.contains("\"removed_files\":1"));
+
+        let cfg = EffectiveConfig {
+            config_path: std::path::PathBuf::from("/tmp/config.json"),
+            config_exists: true,
+            dir: std::path::PathBuf::from("/custom/shots"),
+            dir_source: ConfigSource::Config,
+            policy: crate::screenshots::RetentionPolicy {
+                max_age_secs: None,
+                max_files: Some(10),
+                max_bytes: Some(50_000_000),
+            },
+            max_age_source: ConfigSource::Config,
+            max_files_source: ConfigSource::Env,
+            max_bytes_source: ConfigSource::Config,
+        };
+        let usage = DirUsage {
+            files: 3,
+            bytes: 3_072,
+        };
+        let show_verbose = format_config_show(&cfg, &usage, OutputMode::Verbose).unwrap();
+        assert!(show_verbose.contains("max_size|50MB|config"));
+        assert!(show_verbose.contains("Usage: 3 files (3KiB)"));
+        let updated = format_config_updated(&cfg, OutputMode::Compact).unwrap();
+        assert!(updated.contains("dir=/custom/shots"));
+        assert!(updated.contains("[env override active]"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn formats_screenshot_pruned_field_appropriately() {
+        let meta = CaptureMetadata {
+            target: "monitor:1".into(),
+            output: "out.png".into(),
+            captured_at_unix_ms: 1,
+            desktop_x: 0,
+            desktop_y: 0,
+            crop: crate::capture::Region {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            source_width: 100,
+            source_height: 100,
+            width: 100,
+            height: 100,
+            dpi: 96,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        };
+        assert!(
+            !format_screenshot(&meta, None, OutputMode::Json)
+                .unwrap()
+                .contains("pruned_files")
+        );
+        assert!(
+            !format_screenshot(&meta, Some(0), OutputMode::Verbose)
+                .unwrap()
+                .contains("pruned=")
+        );
+        assert!(
+            format_screenshot(&meta, Some(3), OutputMode::Verbose)
+                .unwrap()
+                .contains("pruned=3")
+        );
+        assert!(
+            format_screenshot(&meta, Some(3), OutputMode::Json)
+                .unwrap()
+                .contains("\"pruned_files\":3")
+        );
     }
 }

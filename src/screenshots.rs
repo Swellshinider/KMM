@@ -9,6 +9,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::CancelFlag;
+
 pub(crate) const DEFAULT_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 pub(crate) const DEFAULT_MAX_FILES: usize = 50;
 pub(crate) const DEFAULT_MAX_BYTES: u64 = 200 * 1024 * 1024;
@@ -92,6 +94,15 @@ pub(crate) struct EffectiveConfig {
     pub max_bytes_source: ConfigSource,
 }
 
+impl EffectiveConfig {
+    pub(crate) fn has_env_override(&self) -> bool {
+        self.dir_source == ConfigSource::Env
+            || self.max_age_source == ConfigSource::Env
+            || self.max_files_source == ConfigSource::Env
+            || self.max_bytes_source == ConfigSource::Env
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ConfigUpdate {
     pub dir: Option<DirSetting>,
@@ -170,12 +181,30 @@ struct StoredScreenshotsConfig {
     max_bytes: Option<Option<u64>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ParsedEnvOverrides {
+    dir: Option<PathBuf>,
+    max_age_secs: Option<Option<u64>>,
+    max_files: Option<Option<usize>>,
+    max_bytes: Option<Option<u64>>,
+}
+
 fn deserialize_double_opt<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn read_process_env(key: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(key) {
+        None => Ok(None),
+        Some(val) => val
+            .into_string()
+            .map(Some)
+            .map_err(|_| format!("Environment variable {key} is not valid UTF-8")),
+    }
 }
 
 fn is_off_token(raw: &str) -> bool {
@@ -325,37 +354,84 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1_024;
     const MIB: u64 = 1_024 * 1_024;
     const GIB: u64 = 1_024 * 1_024 * 1_024;
+    const KB: u64 = 1_000;
+    const MB: u64 = 1_000_000;
+    const GB: u64 = 1_000_000_000;
+
+    if bytes == 0 {
+        return "0B".into();
+    }
+    if bytes.is_multiple_of(GIB) {
+        return format!("{}GiB", bytes / GIB);
+    }
+    if bytes.is_multiple_of(GB) {
+        return format!("{}GB", bytes / GB);
+    }
+    if bytes.is_multiple_of(MIB) {
+        return format!("{}MiB", bytes / MIB);
+    }
+    if bytes.is_multiple_of(MB) {
+        return format!("{}MB", bytes / MB);
+    }
+    if bytes < MIB {
+        if bytes.is_multiple_of(KIB) {
+            return format!("{}KiB", bytes / KIB);
+        }
+        if bytes.is_multiple_of(KB) {
+            return format!("{}KB", bytes / KB);
+        }
+    }
 
     if bytes < KIB {
         format!("{bytes}B")
     } else if bytes < MIB {
-        if bytes.is_multiple_of(KIB) {
-            format!("{}KiB", bytes / KIB)
-        } else {
-            format!("{:.1}KiB", bytes as f64 / KIB as f64)
-        }
+        format!("{:.1}KiB", bytes as f64 / KIB as f64)
     } else if bytes < GIB {
-        if bytes.is_multiple_of(MIB) {
-            format!("{}MiB", bytes / MIB)
-        } else {
-            format!("{:.1}MiB", bytes as f64 / MIB as f64)
-        }
-    } else if bytes.is_multiple_of(GIB) {
-        format!("{}GiB", bytes / GIB)
+        format!("{:.1}MiB", bytes as f64 / MIB as f64)
     } else {
         format!("{:.1}GiB", bytes as f64 / GIB as f64)
     }
 }
 
-pub(crate) fn default_managed_dir() -> PathBuf {
-    std::env::temp_dir().join("kmm").join("screenshots")
+fn non_empty_env<F>(get_env: &F, key: &str) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    Ok(get_env(key)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn default_managed_dir_with<F>(get_env: &F) -> Result<PathBuf, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(runtime) = non_empty_env(get_env, "XDG_RUNTIME_DIR")? {
+            return Ok(PathBuf::from(runtime).join("kmm").join("screenshots"));
+        }
+        if let Some(cache) = non_empty_env(get_env, "XDG_CACHE_HOME")? {
+            return Ok(PathBuf::from(cache).join("kmm").join("screenshots"));
+        }
+        if let Some(home) = non_empty_env(get_env, "HOME")? {
+            return Ok(PathBuf::from(home)
+                .join(".cache")
+                .join("kmm")
+                .join("screenshots"));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = get_env;
+
+    Ok(std::env::temp_dir().join("kmm").join("screenshots"))
 }
 
 fn resolve_config_path_with<F>(get_env: &F) -> Result<PathBuf, String>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Result<Option<String>, String>,
 {
-    if let Some(raw) = get_env(ENV_CONFIG_PATH) {
+    if let Some(raw) = get_env(ENV_CONFIG_PATH)? {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(format!("{ENV_CONFIG_PATH} must not be empty"));
@@ -365,23 +441,23 @@ where
 
     #[cfg(windows)]
     {
-        if let Some(local) = get_env("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
+        if let Some(local) = non_empty_env(get_env, "LOCALAPPDATA")? {
             return Ok(PathBuf::from(local).join("kmm").join("config.json"));
         }
-        if let Some(roaming) = get_env("APPDATA").filter(|s| !s.trim().is_empty()) {
+        if let Some(roaming) = non_empty_env(get_env, "APPDATA")? {
             return Ok(PathBuf::from(roaming).join("kmm").join("config.json"));
         }
-        if let Some(profile) = get_env("USERPROFILE").filter(|s| !s.trim().is_empty()) {
+        if let Some(profile) = non_empty_env(get_env, "USERPROFILE")? {
             return Ok(PathBuf::from(profile).join(".kmm").join("config.json"));
         }
     }
 
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = get_env("XDG_CONFIG_HOME").filter(|s| !s.trim().is_empty()) {
+        if let Some(xdg) = non_empty_env(get_env, "XDG_CONFIG_HOME")? {
             return Ok(PathBuf::from(xdg).join("kmm").join("config.json"));
         }
-        if let Some(home) = get_env("HOME").filter(|s| !s.trim().is_empty()) {
+        if let Some(home) = non_empty_env(get_env, "HOME")? {
             return Ok(PathBuf::from(home)
                 .join(".config")
                 .join("kmm")
@@ -390,6 +466,38 @@ where
     }
 
     Ok(std::env::temp_dir().join("kmm").join("config.json"))
+}
+
+fn parse_env_overrides<F>(get_env: &F) -> Result<ParsedEnvOverrides, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    let mut out = ParsedEnvOverrides::default();
+
+    if let Some(env_dir) = get_env(ENV_SCREENSHOT_DIR)? {
+        let trimmed = env_dir.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{ENV_SCREENSHOT_DIR} must not be empty"));
+        }
+        out.dir = Some(PathBuf::from(trimmed));
+    }
+    if let Some(raw) = get_env(ENV_SCREENSHOT_MAX_AGE)? {
+        let parsed = parse_max_age_setting(&raw)
+            .map_err(|e| format!("Invalid {ENV_SCREENSHOT_MAX_AGE}: {e}"))?;
+        out.max_age_secs = Some(parsed.into_option());
+    }
+    if let Some(raw) = get_env(ENV_SCREENSHOT_MAX_FILES)? {
+        let parsed = parse_max_files_setting(&raw)
+            .map_err(|e| format!("Invalid {ENV_SCREENSHOT_MAX_FILES}: {e}"))?;
+        out.max_files = Some(parsed.into_option());
+    }
+    if let Some(raw) = get_env(ENV_SCREENSHOT_MAX_SIZE)? {
+        let parsed = parse_max_size_setting(&raw)
+            .map_err(|e| format!("Invalid {ENV_SCREENSHOT_MAX_SIZE}: {e}"))?;
+        out.max_bytes = Some(parsed.into_option());
+    }
+
+    Ok(out)
 }
 
 fn read_stored_config(path: &Path) -> Result<(StoredConfig, bool), String> {
@@ -412,13 +520,20 @@ fn read_stored_config(path: &Path) -> Result<(StoredConfig, bool), String> {
 }
 
 fn validate_stored_config(cfg: &StoredConfig, path: &Path) -> Result<(), String> {
-    if let Some(dir) = &cfg.screenshots.dir
-        && dir.trim().is_empty()
-    {
-        return Err(format!(
-            "Invalid config '{}': screenshots.dir must not be empty",
-            path.display()
-        ));
+    if let Some(dir) = &cfg.screenshots.dir {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "Invalid config '{}': screenshots.dir must not be empty",
+                path.display()
+            ));
+        }
+        if !Path::new(trimmed).is_absolute() {
+            return Err(format!(
+                "Invalid config '{}': screenshots.dir must be an absolute path",
+                path.display()
+            ));
+        }
     }
     if cfg.screenshots.max_age_secs == Some(Some(0)) {
         return Err(format!(
@@ -452,9 +567,8 @@ fn write_stored_config(path: &Path, cfg: &StoredConfig) -> Result<(), String> {
             )
         })?;
     }
-    let json = serde_json::to_string_pretty(cfg)
+    let mut payload = serde_json::to_string_pretty(cfg)
         .map_err(|err| format!("Cannot serialize config: {err}"))?;
-    let mut payload = json;
     payload.push('\n');
 
     let tmp_name = format!(
@@ -468,40 +582,39 @@ fn write_stored_config(path: &Path, cfg: &StoredConfig) -> Result<(), String> {
         .map(|p| p.join(&tmp_name))
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
 
-    fs::write(&tmp_path, &payload).map_err(|err| {
-        format!(
+    if let Err(err) = fs::write(&tmp_path, &payload) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
             "Cannot write temporary config '{}': {err}",
             tmp_path.display()
-        )
-    })?;
+        ));
+    }
 
-    if fs::rename(&tmp_path, path).is_err() {
-        // On Windows, rename fails when the destination file already exists.
-        let write_res = fs::write(path, &payload);
+    if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        write_res.map_err(|err| format!("Cannot write config file '{}': {err}", path.display()))?;
+        return Err(format!(
+            "Cannot replace config file '{}': {err}",
+            path.display()
+        ));
     }
     Ok(())
 }
 
-fn load_effective_config_with<F>(get_env: &F) -> Result<EffectiveConfig, String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let config_path = resolve_config_path_with(get_env)?;
-    let (stored, config_exists) = read_stored_config(&config_path)?;
+fn build_effective_config(
+    config_path: PathBuf,
+    config_exists: bool,
+    stored: &StoredConfig,
+    default_dir: PathBuf,
+    env: ParsedEnvOverrides,
+) -> EffectiveConfig {
     let s = &stored.screenshots;
 
     let (mut dir, mut dir_source) = match &s.dir {
         Some(custom) => (PathBuf::from(custom.trim()), ConfigSource::Config),
-        None => (default_managed_dir(), ConfigSource::Default),
+        None => (default_dir, ConfigSource::Default),
     };
-    if let Some(env_dir) = get_env(ENV_SCREENSHOT_DIR) {
-        let trimmed = env_dir.trim();
-        if trimmed.is_empty() {
-            return Err(format!("{ENV_SCREENSHOT_DIR} must not be empty"));
-        }
-        dir = PathBuf::from(trimmed);
+    if let Some(env_dir) = env.dir {
+        dir = env_dir;
         dir_source = ConfigSource::Env;
     }
 
@@ -509,10 +622,8 @@ where
         Some(val) => (val, ConfigSource::Config),
         None => (Some(DEFAULT_MAX_AGE_SECS), ConfigSource::Default),
     };
-    if let Some(raw) = get_env(ENV_SCREENSHOT_MAX_AGE) {
-        let parsed = parse_max_age_setting(&raw)
-            .map_err(|e| format!("Invalid {ENV_SCREENSHOT_MAX_AGE}: {e}"))?;
-        max_age_secs = parsed.into_option();
+    if let Some(env_age) = env.max_age_secs {
+        max_age_secs = env_age;
         max_age_source = ConfigSource::Env;
     }
 
@@ -520,10 +631,8 @@ where
         Some(val) => (val, ConfigSource::Config),
         None => (Some(DEFAULT_MAX_FILES), ConfigSource::Default),
     };
-    if let Some(raw) = get_env(ENV_SCREENSHOT_MAX_FILES) {
-        let parsed = parse_max_files_setting(&raw)
-            .map_err(|e| format!("Invalid {ENV_SCREENSHOT_MAX_FILES}: {e}"))?;
-        max_files = parsed.into_option();
+    if let Some(env_files) = env.max_files {
+        max_files = env_files;
         max_files_source = ConfigSource::Env;
     }
 
@@ -531,14 +640,12 @@ where
         Some(val) => (val, ConfigSource::Config),
         None => (Some(DEFAULT_MAX_BYTES), ConfigSource::Default),
     };
-    if let Some(raw) = get_env(ENV_SCREENSHOT_MAX_SIZE) {
-        let parsed = parse_max_size_setting(&raw)
-            .map_err(|e| format!("Invalid {ENV_SCREENSHOT_MAX_SIZE}: {e}"))?;
-        max_bytes = parsed.into_option();
+    if let Some(env_bytes) = env.max_bytes {
+        max_bytes = env_bytes;
         max_bytes_source = ConfigSource::Env;
     }
 
-    Ok(EffectiveConfig {
+    EffectiveConfig {
         config_path,
         config_exists,
         dir,
@@ -551,25 +658,54 @@ where
         max_age_source,
         max_files_source,
         max_bytes_source,
-    })
+    }
+}
+
+fn load_effective_config_with<F>(get_env: &F) -> Result<EffectiveConfig, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    let config_path = resolve_config_path_with(get_env)?;
+    let default_dir = default_managed_dir_with(get_env)?;
+    let env = parse_env_overrides(get_env)?;
+    let (stored, config_exists) = read_stored_config(&config_path)?;
+    Ok(build_effective_config(
+        config_path,
+        config_exists,
+        &stored,
+        default_dir,
+        env,
+    ))
 }
 
 pub(crate) fn load_effective_config() -> Result<EffectiveConfig, String> {
-    let get_env = |key: &str| std::env::var(key).ok();
-    load_effective_config_with(&get_env)
+    load_effective_config_with(&read_process_env)
+}
+
+fn absolutize_dir(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|err| format!("Cannot resolve current directory for '--dir': {err}"))?;
+        Ok(cwd.join(path))
+    }
 }
 
 fn update_config_with<F>(update: &ConfigUpdate, get_env: &F) -> Result<EffectiveConfig, String>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Result<Option<String>, String>,
 {
     let config_path = resolve_config_path_with(get_env)?;
+    let default_dir = default_managed_dir_with(get_env)?;
+    // Validate environment overrides upfront before mutating config.json.
+    let env = parse_env_overrides(get_env)?;
     let (mut stored, _) = read_stored_config(&config_path)?;
 
     if let Some(dir) = &update.dir {
         stored.screenshots.dir = match dir {
             DirSetting::Default => None,
-            DirSetting::Custom(p) => Some(p.display().to_string()),
+            DirSetting::Custom(p) => Some(absolutize_dir(p)?.display().to_string()),
         };
     }
     if let Some(max_age) = update.max_age_secs {
@@ -583,19 +719,27 @@ where
     }
 
     write_stored_config(&config_path, &stored)?;
-    load_effective_config_with(get_env)
+    Ok(build_effective_config(
+        config_path,
+        true,
+        &stored,
+        default_dir,
+        env,
+    ))
 }
 
 pub(crate) fn update_config(update: &ConfigUpdate) -> Result<EffectiveConfig, String> {
-    let get_env = |key: &str| std::env::var(key).ok();
-    update_config_with(update, &get_env)
+    update_config_with(update, &read_process_env)
 }
 
 fn reset_config_with<F>(get_env: &F) -> Result<EffectiveConfig, String>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Result<Option<String>, String>,
 {
     let config_path = resolve_config_path_with(get_env)?;
+    let default_dir = default_managed_dir_with(get_env)?;
+    // Validate environment overrides upfront before removing config.json.
+    let env = parse_env_overrides(get_env)?;
     match fs::remove_file(&config_path) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -606,12 +750,17 @@ where
             ));
         }
     }
-    load_effective_config_with(get_env)
+    Ok(build_effective_config(
+        config_path,
+        false,
+        &StoredConfig::default(),
+        default_dir,
+        env,
+    ))
 }
 
 pub(crate) fn reset_config() -> Result<EffectiveConfig, String> {
-    let get_env = |key: &str| std::env::var(key).ok();
-    reset_config_with(&get_env)
+    reset_config_with(&read_process_env)
 }
 
 /// Checks that a filename belongs to KMM's managed screenshot naming convention (`kmm-*.png`).
@@ -638,14 +787,41 @@ fn sanitize_slug(raw: &str) -> String {
     slug
 }
 
+fn ensure_dir_not_symlink(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Managed screenshot directory '{}' must not be a symlink",
+                    dir.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Managed screenshot path '{}' is not a directory",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Cannot inspect managed screenshot directory '{}': {err}",
+            dir.display()
+        )),
+    }
+}
+
 /// Creates the managed screenshot directory if needed and returns a collision-free `kmm-*.png` path.
 pub(crate) fn allocate_managed_path(dir: &Path, target_slug: &str) -> Result<PathBuf, String> {
+    ensure_dir_not_symlink(dir)?;
     fs::create_dir_all(dir).map_err(|err| {
         format!(
             "Cannot create managed screenshot directory '{}': {err}",
             dir.display()
         )
     })?;
+    ensure_dir_not_symlink(dir)?;
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
@@ -653,11 +829,15 @@ pub(crate) fn allocate_managed_path(dir: &Path, target_slug: &str) -> Result<Pat
     let slug = sanitize_slug(target_slug);
     let pid = std::process::id();
     let seq = FILENAME_SEQ.fetch_add(1, Ordering::Relaxed);
-    let filename = format!("{MANAGED_PREFIX}{unix_ms}-{slug}-{pid}-{seq}{MANAGED_SUFFIX}");
+    let filename = format!("{MANAGED_PREFIX}{unix_ms}-{slug}-{pid}-{seq:06}{MANAGED_SUFFIX}");
     Ok(dir.join(filename))
 }
 
-fn scan_managed_files(dir: &Path) -> Result<Vec<ManagedFile>, String> {
+fn scan_managed_files(dir: &Path, cancel: &CancelFlag) -> Result<Vec<ManagedFile>, String> {
+    if cancel.is_cancelled() {
+        return Err("Operation cancelled".into());
+    }
+    ensure_dir_not_symlink(dir)?;
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -671,6 +851,9 @@ fn scan_managed_files(dir: &Path) -> Result<Vec<ManagedFile>, String> {
 
     let mut files = Vec::new();
     for entry_res in read_dir {
+        if cancel.is_cancelled() {
+            return Err("Operation cancelled".into());
+        }
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -693,7 +876,12 @@ fn scan_managed_files(dir: &Path) -> Result<Vec<ManagedFile>, String> {
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Cannot inspect managed screenshot '{}': {err}",
+                    path.display()
+                ));
+            }
         };
         if !meta.file_type().is_file() {
             continue;
@@ -716,11 +904,14 @@ fn scan_managed_files(dir: &Path) -> Result<Vec<ManagedFile>, String> {
     Ok(files)
 }
 
-pub(crate) fn managed_dir_usage(dir: &Path) -> Result<DirUsage, String> {
-    let files = scan_managed_files(dir)?;
+pub(crate) fn managed_dir_usage(dir: &Path, cancel: &CancelFlag) -> Result<DirUsage, String> {
+    let files = scan_managed_files(dir, cancel)?;
+    let bytes = files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.bytes));
     Ok(DirUsage {
         files: files.len(),
-        bytes: files.iter().map(|f| f.bytes).sum(),
+        bytes,
     })
 }
 
@@ -774,8 +965,7 @@ fn select_candidates(
                     .iter()
                     .enumerate()
                     .filter(|(idx, _)| !marked[*idx])
-                    .map(|(_, f)| f.bytes)
-                    .sum();
+                    .fold(0u64, |acc, (_, f)| acc.saturating_add(f.bytes));
                 for (idx, file) in files.iter().enumerate() {
                     if remaining_bytes <= max_bytes {
                         break;
@@ -792,13 +982,14 @@ fn select_candidates(
     marked
 }
 
-/// Runs explicit cleanup (`kmm clean`). Fails if any candidate cannot be deleted (ignoring `NotFound`).
+/// Runs explicit cleanup (`kmm clean`). Respects `cancel` and fails if any candidate cannot be deleted (ignoring `NotFound`).
 pub(crate) fn clean_managed_dir(
     dir: &Path,
     mode: CleanMode,
     dry_run: bool,
+    cancel: &CancelFlag,
 ) -> Result<CleanReport, String> {
-    clean_managed_dir_at(dir, mode, dry_run, SystemTime::now(), None)
+    clean_managed_dir_at(dir, mode, dry_run, SystemTime::now(), None, cancel)
 }
 
 fn clean_managed_dir_at(
@@ -807,8 +998,9 @@ fn clean_managed_dir_at(
     dry_run: bool,
     now: SystemTime,
     exclude: Option<&Path>,
+    cancel: &CancelFlag,
 ) -> Result<CleanReport, String> {
-    let files = scan_managed_files(dir)?;
+    let files = scan_managed_files(dir, cancel)?;
     let exclude_name = exclude.and_then(|p| p.file_name());
     let marked = select_candidates(&files, mode, now, exclude_name);
 
@@ -819,9 +1011,12 @@ fn clean_managed_dir_at(
     let mut errors = Vec::new();
 
     for (file, should_remove) in files.into_iter().zip(marked) {
+        if cancel.is_cancelled() {
+            return Err("Operation cancelled".into());
+        }
         if !should_remove {
             remaining_files += 1;
-            remaining_bytes += file.bytes;
+            remaining_bytes = remaining_bytes.saturating_add(file.bytes);
             continue;
         }
         let age_secs = now
@@ -829,7 +1024,7 @@ fn clean_managed_dir_at(
             .unwrap_or(Duration::ZERO)
             .as_secs();
         if dry_run {
-            removed_bytes += file.bytes;
+            removed_bytes = removed_bytes.saturating_add(file.bytes);
             removed.push(CleanFileEntry {
                 path: file.path.display().to_string(),
                 bytes: file.bytes,
@@ -839,7 +1034,7 @@ fn clean_managed_dir_at(
         }
         match fs::remove_file(&file.path) {
             Ok(()) => {
-                removed_bytes += file.bytes;
+                removed_bytes = removed_bytes.saturating_add(file.bytes);
                 removed.push(CleanFileEntry {
                     path: file.path.display().to_string(),
                     bytes: file.bytes,
@@ -850,19 +1045,22 @@ fn clean_managed_dir_at(
                 // Concurrent cleanup already removed this file.
             }
             Err(err) => {
-                remaining_files += 1;
-                remaining_bytes += file.bytes;
                 errors.push(format!("'{}': {err}", file.path.display()));
             }
         }
     }
 
     if !errors.is_empty() {
-        return Err(format!(
-            "Failed to delete {} screenshot(s): {}",
-            errors.len(),
-            errors.join("; ")
-        ));
+        let prefix = if removed.is_empty() {
+            format!("Failed to delete {} screenshot(s)", errors.len())
+        } else {
+            format!(
+                "Deleted {} screenshot(s), but failed to delete {}",
+                removed.len(),
+                errors.len()
+            )
+        };
+        return Err(format!("{prefix}: {}", errors.join("; ")));
     }
 
     Ok(CleanReport {
@@ -877,18 +1075,24 @@ fn clean_managed_dir_at(
 }
 
 /// Opportunistic best-effort auto-prune run after saving a managed screenshot.
-/// Never deletes `exclude` (the newly captured file) and never fails the capture itself;
-/// returns `(removed_files, warnings)`.
+/// Never deletes `exclude` (the newly captured file), stops immediately on `cancel`,
+/// and never fails the capture itself; returns `(removed_files, warnings)`.
 pub(crate) fn auto_prune_best_effort(
     dir: &Path,
     policy: RetentionPolicy,
     exclude: &Path,
+    cancel: &CancelFlag,
 ) -> (usize, Vec<String>) {
-    if policy.max_age_secs.is_none() && policy.max_files.is_none() && policy.max_bytes.is_none() {
+    if cancel.is_cancelled()
+        || (policy.max_age_secs.is_none()
+            && policy.max_files.is_none()
+            && policy.max_bytes.is_none())
+    {
         return (0, Vec::new());
     }
-    let files = match scan_managed_files(dir) {
+    let files = match scan_managed_files(dir, cancel) {
         Ok(files) => files,
+        Err(_) if cancel.is_cancelled() => return (0, Vec::new()),
         Err(err) => return (0, vec![format!("auto-prune skipped: {err}")]),
     };
     let now = SystemTime::now();
@@ -898,6 +1102,9 @@ pub(crate) fn auto_prune_best_effort(
     let mut removed_count = 0usize;
     let mut warnings = Vec::new();
     for (file, should_remove) in files.into_iter().zip(marked) {
+        if cancel.is_cancelled() {
+            break;
+        }
         if !should_remove {
             continue;
         }
@@ -927,6 +1134,12 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn map_env(
+        map: &HashMap<String, String>,
+    ) -> impl Fn(&str) -> Result<Option<String>, String> + '_ {
+        move |k: &str| Ok(map.get(k).cloned())
     }
 
     #[test]
@@ -977,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_durations_and_bytes_compactly() {
+    fn formats_durations_and_bytes_with_exact_unit_round_trip() {
         assert_eq!(format_duration(0), "0s");
         assert_eq!(format_duration(45), "45s");
         assert_eq!(format_duration(900), "15m");
@@ -985,15 +1198,27 @@ mod tests {
         assert_eq!(format_duration(3_600), "1h");
         assert_eq!(format_duration(90), "90s");
 
+        assert_eq!(format_bytes(0), "0B");
         assert_eq!(format_bytes(512), "512B");
         assert_eq!(format_bytes(2_048), "2KiB");
+        assert_eq!(format_bytes(10_000), "10KB");
+        assert_eq!(format_bytes(50_000_000), "50MB");
+        assert_eq!(format_bytes(1_000_000_000), "1GB");
         assert_eq!(format_bytes(200 * 1024 * 1024), "200MiB");
         assert_eq!(format_bytes(1_536 * 1024), "1.5MiB");
+
+        // Exact SI and IEC units round-trip cleanly through parse_size_bytes.
+        for raw in ["512B", "10KB", "2KiB", "50MB", "200MiB", "1GB", "2GiB"] {
+            let parsed = parse_size_bytes(raw).unwrap();
+            assert_eq!(parse_size_bytes(&format_bytes(parsed)).unwrap(), parsed);
+        }
     }
 
     #[test]
     fn managed_filename_guard_matches_only_kmm_pngs() {
-        assert!(is_managed_filename("kmm-1700000000-app-1a04f2-123-0.png"));
+        assert!(is_managed_filename(
+            "kmm-1700000000-app-1a04f2-123-000000.png"
+        ));
         assert!(!is_managed_filename("kmm-.png"));
         assert!(!is_managed_filename("window.png"));
         assert!(!is_managed_filename("kmm-123.jpg"));
@@ -1001,36 +1226,36 @@ mod tests {
     }
 
     #[test]
-    fn config_precedence_and_null_vs_unset_persistence() {
+    fn config_precedence_absolutizes_dir_validates_env_before_writing_and_recovers_on_reset() {
         let root = unique_temp_dir("cfg");
         let cfg_path = root.join("config.json");
         let custom_dir = root.join("custom-shots");
 
         let mut env_map = HashMap::new();
         env_map.insert(ENV_CONFIG_PATH.to_string(), cfg_path.display().to_string());
-        let get_env = |k: &str| env_map.get(k).cloned();
 
         // 1. Built-in defaults when config file does not exist.
-        let eff = load_effective_config_with(&get_env).unwrap();
+        let eff = load_effective_config_with(&map_env(&env_map)).unwrap();
         assert!(!eff.config_exists);
         assert_eq!(eff.dir_source, ConfigSource::Default);
         assert_eq!(eff.policy.max_age_secs, Some(DEFAULT_MAX_AGE_SECS));
         assert_eq!(eff.policy.max_files, Some(DEFAULT_MAX_FILES));
         assert_eq!(eff.policy.max_bytes, Some(DEFAULT_MAX_BYTES));
 
-        // 2. Partial update persists only modified fields; unset fields remain Default.
+        // 2. Partial update persists only modified fields; relative dir is absolutized.
         let eff = update_config_with(
             &ConfigUpdate {
-                dir: Some(DirSetting::Custom(custom_dir.clone())),
+                dir: Some(DirSetting::Custom(PathBuf::from("rel-shots"))),
                 max_age_secs: Some(LimitSetting::Off),
                 max_files: Some(LimitSetting::Value(15)),
                 max_bytes: None,
             },
-            &get_env,
+            &map_env(&env_map),
         )
         .unwrap();
         assert!(eff.config_exists);
-        assert_eq!(eff.dir, custom_dir);
+        assert!(eff.dir.is_absolute());
+        assert!(eff.dir.ends_with("rel-shots"));
         assert_eq!(eff.dir_source, ConfigSource::Config);
         assert_eq!(eff.policy.max_age_secs, None);
         assert_eq!(eff.max_age_source, ConfigSource::Config);
@@ -1039,11 +1264,50 @@ mod tests {
         assert_eq!(eff.policy.max_bytes, Some(DEFAULT_MAX_BYTES));
         assert_eq!(eff.max_bytes_source, ConfigSource::Default);
 
-        // 3. Environment overrides config values cleanly.
-        env_map.insert(ENV_SCREENSHOT_MAX_AGE.to_string(), "30m".to_string());
-        env_map.insert(ENV_SCREENSHOT_MAX_SIZE.to_string(), "10MiB".to_string());
-        let get_env_override = |k: &str| env_map.get(k).cloned();
-        let eff = load_effective_config_with(&get_env_override).unwrap();
+        // 3. Updating dir to Custom(abs) and back to Default works cleanly.
+        let eff = update_config_with(
+            &ConfigUpdate {
+                dir: Some(DirSetting::Custom(custom_dir.clone())),
+                ..Default::default()
+            },
+            &map_env(&env_map),
+        )
+        .unwrap();
+        assert_eq!(eff.dir, custom_dir);
+        let eff = update_config_with(
+            &ConfigUpdate {
+                dir: Some(DirSetting::Default),
+                ..Default::default()
+            },
+            &map_env(&env_map),
+        )
+        .unwrap();
+        assert_eq!(eff.dir_source, ConfigSource::Default);
+
+        // 4. Invalid env override fails BEFORE mutating or deleting config.json.
+        let before_raw = fs::read_to_string(&cfg_path).unwrap();
+        let mut bad_env = env_map.clone();
+        bad_env.insert(ENV_SCREENSHOT_MAX_AGE.to_string(), "invalid".to_string());
+        assert!(
+            update_config_with(
+                &ConfigUpdate {
+                    max_files: Some(LimitSetting::Value(99)),
+                    ..Default::default()
+                },
+                &map_env(&bad_env)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_raw);
+        assert!(reset_config_with(&map_env(&bad_env)).is_err());
+        assert!(cfg_path.exists());
+
+        // 5. Valid environment overrides config values cleanly.
+        let mut valid_env = env_map.clone();
+        valid_env.insert(ENV_SCREENSHOT_MAX_AGE.to_string(), "30m".to_string());
+        valid_env.insert(ENV_SCREENSHOT_MAX_SIZE.to_string(), "10MiB".to_string());
+        let eff = load_effective_config_with(&map_env(&valid_env)).unwrap();
+        assert!(eff.has_env_override());
         assert_eq!(eff.policy.max_age_secs, Some(1_800));
         assert_eq!(eff.max_age_source, ConfigSource::Env);
         assert_eq!(eff.policy.max_bytes, Some(10 * 1024 * 1024));
@@ -1051,11 +1315,22 @@ mod tests {
         assert_eq!(eff.policy.max_files, Some(15));
         assert_eq!(eff.max_files_source, ConfigSource::Config);
 
-        // 4. Reset removes config file and restores defaults (non-env fields).
-        let mut clean_env = HashMap::new();
-        clean_env.insert(ENV_CONFIG_PATH.to_string(), cfg_path.display().to_string());
-        let get_clean_env = |k: &str| clean_env.get(k).cloned();
-        let eff = reset_config_with(&get_clean_env).unwrap();
+        // 6. Corrupt / invalid stored configs fail fast on load, and reset recovers cleanly.
+        for bad_json in [
+            "{not json",
+            r#"{"screenshots":{"unknown":1}}"#,
+            r#"{"screenshots":{"max_files":0}}"#,
+            r#"{"screenshots":{"max_age_secs":0}}"#,
+            r#"{"screenshots":{"max_bytes":0}}"#,
+            r#"{"screenshots":{"dir":"relative/path"}}"#,
+        ] {
+            fs::write(&cfg_path, bad_json).unwrap();
+            assert!(
+                load_effective_config_with(&map_env(&env_map)).is_err(),
+                "{bad_json} should fail"
+            );
+        }
+        let eff = reset_config_with(&map_env(&env_map)).unwrap();
         assert!(!eff.config_exists);
         assert_eq!(eff.policy, RetentionPolicy::default());
         assert_eq!(eff.max_age_source, ConfigSource::Default);
@@ -1064,24 +1339,38 @@ mod tests {
     }
 
     #[test]
-    fn retention_selection_combines_age_count_size_and_protects_excluded_file() {
+    fn retention_selection_combines_age_count_size_and_handles_boundaries_and_clock_skew() {
         let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let mk = |name: &str, age_secs: u64, bytes: u64| ManagedFile {
+        let mk = |name: &str, modified: SystemTime, bytes: u64| ManagedFile {
             path: PathBuf::from(name),
             file_name: OsString::from(name),
             bytes,
-            modified: now - Duration::from_secs(age_secs),
+            modified,
         };
 
-        // Sorted oldest -> newest.
+        // Sorted oldest -> newest, including exact boundary (age == 3600) and future mtime.
         let files = vec![
-            mk("kmm-1.png", 5_000, 100), // older than 3600s -> removed by age
-            mk("kmm-2.png", 1_000, 400), // removed by count/size
-            mk("kmm-3.png", 500, 400),   // removed by size
-            mk("kmm-4.png", 100, 400),   // kept
-            mk("kmm-5.png", 10, 900),    // excluded (newly captured, exceeds max_bytes alone)
+            mk("kmm-1.png", now - Duration::from_secs(3_601), 100), // > 3600s -> removed by age
+            mk("kmm-2.png", now - Duration::from_secs(3_600), 400), // == 3600s -> NOT removed by age
+            mk("kmm-3.png", now - Duration::from_secs(500), 400),
+            mk("kmm-4.png", now + Duration::from_secs(60), 400), // future mtime -> age clamped to 0
+            mk("kmm-5.png", now - Duration::from_secs(10), 900), // excluded newly captured
         ];
 
+        // Pure age check: only strictly older than 3600s is removed; exact boundary & future mtime survive.
+        let age_only = select_candidates(
+            &files,
+            CleanMode::Policy(RetentionPolicy {
+                max_age_secs: Some(3_600),
+                max_files: None,
+                max_bytes: None,
+            }),
+            now,
+            None,
+        );
+        assert_eq!(age_only, vec![true, false, false, false, false]);
+
+        // Combined age + count + size, with excluded kmm-5 exceeding max_bytes alone.
         let policy = RetentionPolicy {
             max_age_secs: Some(3_600),
             max_files: Some(3),
@@ -1093,8 +1382,6 @@ mod tests {
             now,
             Some(std::ffi::OsStr::new("kmm-5.png")),
         );
-        // kmm-1 removed by age; kmm-2 removed by count (4->3); remaining bytes = 400+400+900 = 1700 > 800,
-        // so kmm-3 (1300) and kmm-4 (900) are removed, while excluded kmm-5 is never deleted!
         assert_eq!(marked, vec![true, true, true, true, false]);
 
         // With higher byte cap (1300), kmm-4 + kmm-5 fit (400 + 900 = 1300).
@@ -1113,11 +1400,11 @@ mod tests {
     }
 
     #[test]
-    fn clean_managed_dir_ignores_unrelated_files_and_supports_dry_run() {
+    fn clean_managed_dir_ignores_unrelated_files_supports_dry_run_and_honors_cancel() {
         let dir = unique_temp_dir("clean");
-        let p1 = dir.join("kmm-1000-app-1-1-0.png");
-        let p2 = dir.join("kmm-2000-app-1-1-1.png");
-        let p3 = dir.join("kmm-3000-app-1-1-2.png");
+        let p1 = dir.join("kmm-1000-app-1-1-000000.png");
+        let p2 = dir.join("kmm-2000-app-1-1-000001.png");
+        let p3 = dir.join("kmm-3000-app-1-1-000002.png");
         let unrelated = dir.join("user-important.png");
         let subdir = dir.join("kmm-fake.png");
 
@@ -1126,6 +1413,15 @@ mod tests {
         fs::write(&p3, vec![3u8; 300]).unwrap();
         fs::write(&unrelated, vec![9u8; 500]).unwrap();
         fs::create_dir(&subdir).unwrap();
+
+        // Pre-cancelled flag aborts without deleting anything.
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        let err = clean_managed_dir(&dir, CleanMode::All, false, &cancelled).unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert!(p1.exists() && p2.exists() && p3.exists());
+
+        let cancel = CancelFlag::new();
 
         // Dry run keeps 1 newest managed file -> would delete 2 files.
         let dry = clean_managed_dir(
@@ -1136,6 +1432,7 @@ mod tests {
                 max_bytes: None,
             }),
             true,
+            &cancel,
         )
         .unwrap();
         assert!(dry.dry_run);
@@ -1144,7 +1441,7 @@ mod tests {
         assert!(p1.exists() && p2.exists() && p3.exists());
 
         // Real run with All deletes all 3 kmm-*.png, preserves unrelated file and subdir.
-        let report = clean_managed_dir(&dir, CleanMode::All, false).unwrap();
+        let report = clean_managed_dir(&dir, CleanMode::All, false, &cancel).unwrap();
         assert_eq!(report.removed_files, 3);
         assert_eq!(report.removed_bytes, 600);
         assert_eq!(report.remaining_files, 0);
@@ -1156,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_prune_best_effort_preserves_excluded_file() {
+    fn auto_prune_best_effort_preserves_excluded_file_and_stops_on_cancel() {
         let dir = unique_temp_dir("prune");
         let old1 = allocate_managed_path(&dir, "mon-1").unwrap();
         fs::write(&old1, vec![0u8; 100]).unwrap();
@@ -1165,6 +1462,9 @@ mod tests {
         let newest = allocate_managed_path(&dir, "mon-1").unwrap();
         fs::write(&newest, vec![0u8; 100]).unwrap();
 
+        // Cancelled auto-prune deletes nothing.
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
         let (removed, warnings) = auto_prune_best_effort(
             &dir,
             RetentionPolicy {
@@ -1173,6 +1473,22 @@ mod tests {
                 max_bytes: None,
             },
             &newest,
+            &cancelled,
+        );
+        assert_eq!(removed, 0);
+        assert!(warnings.is_empty());
+        assert!(old1.exists() && old2.exists() && newest.exists());
+
+        let cancel = CancelFlag::new();
+        let (removed, warnings) = auto_prune_best_effort(
+            &dir,
+            RetentionPolicy {
+                max_age_secs: None,
+                max_files: Some(1),
+                max_bytes: None,
+            },
+            &newest,
+            &cancel,
         );
         assert_eq!(removed, 2);
         assert!(warnings.is_empty());
@@ -1180,5 +1496,33 @@ mod tests {
         assert!(!old1.exists() && !old2.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_managed_dir_and_skips_symlink_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink");
+        let real_dir = root.join("real");
+        let outside = root.join("outside.png");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(&outside, vec![7u8; 64]).unwrap();
+
+        let link_file = real_dir.join("kmm-9999-link.png");
+        symlink(&outside, &link_file).unwrap();
+
+        let cancel = CancelFlag::new();
+        let report = clean_managed_dir(&real_dir, CleanMode::All, false, &cancel).unwrap();
+        assert_eq!(report.removed_files, 0);
+        assert!(outside.exists());
+        assert!(fs::symlink_metadata(&link_file).is_ok());
+
+        let link_dir = root.join("link-dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert!(clean_managed_dir(&link_dir, CleanMode::All, false, &cancel).is_err());
+        assert!(allocate_managed_path(&link_dir, "mon-1").is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
