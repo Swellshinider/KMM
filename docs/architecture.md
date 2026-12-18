@@ -12,7 +12,8 @@ keyboard, screenshot retention/cleanup, and config commands compile cross-platfo
 | --- | --- |
 | `src/main.rs`, `src/cli.rs` | Parse `clap` subcommands/flags, wire `Ctrl+C` / `Ctrl+Alt+F9` cancellation, dispatch commands, and return explicit exit codes (`0`, `1`, `2`, `130`). |
 | `src/schema.rs` | JSON batch automation schema (`AutomationFile`, `AutomationBlock`, `ActionSpec`), hex window ID normalization, and full upfront validation before any OS input. |
-| `src/runner.rs` | Unified executor for single commands and JSON batches: target resolution (`--monitor`, `--app`, `--abs`, default monitor `1`), relative-to-virtual coordinate translation, inter-action delays, and fail-fast step reporting. |
+| `src/runner.rs` | Unified executor for single commands and JSON batches: target resolution (`--monitor`, `--app`, `--abs`, default monitor `1`), relative-to-virtual coordinate translation, inter-action delays, and fail-fast step reporting. Tests live in `src/runner_tests.rs`. |
+| `src/backend.rs` | `PlatformBackend` seam used by the runner (resolve monitor/window, focus, window state/ops, screenshots) with the Windows implementation and an unsupported-platform stub. |
 | `src/output.rs` | Token-efficient `\|`-delimited tables and compact `OK` messages, plus `--verbose` and `--json` formatters. |
 | `src/cancel.rs` | Shared `CancelFlag` (`Arc<AtomicBool>`) and cancellable sliced sleeping. |
 | `src/input.rs` | Synchronous `InputEngine` supporting `human` (curved moves, natural typing cadence with 5% typo/backspace correction) and `instant` (direct moves, typing without typos that still honors explicit delays) modes, plus clicks, double-clicks, holds, drags, wheel-step scrolling, key combos, and guaranteed defensive release on error or cancellation. |
@@ -23,7 +24,7 @@ keyboard, screenshot retention/cleanup, and config commands compile cross-platfo
 | `src/desktop.rs` | Windows per-monitor DPI-aware monitor enumeration (deterministic `1..N` IDs + refresh rate via `EnumDisplaySettingsW`), eligible window listing with stable lowercase hex `HWND` IDs and monitor-relative coordinates, and verified window focus. |
 | `src/window_ops.rs` | Cross-platform window state model: `WindowState`/`SnapSlot`/`WindowOp`, geometric `classify` (docked slots inferred from the monitor work area), and `snap_path`, a BFS over the verified `Win`+arrow transition graph. `desktop.rs` holds the Windows API half (`apply_window_op`: minimize/maximize/restore/resize); `runner.rs` drives snap/unsnap by focusing, pressing one key combo, and verifying state per step. |
 | `src/capture.rs` | Windows Graphics Capture (`CreateForWindow` and `CreateForMonitor`) with WIC PNG encoding directly to file, native 1:1 resolution by default, optional `--crop` and `--max-size`. |
-| `src/screenshots.rs` | Cross-platform managed screenshot directory (`<temp>/kmm/screenshots`), strict `kmm-*.png` ownership guard, local retention config (`config.json` + env overrides), opportunistic auto-prune, and `kmm clean` / `kmm config` logic. |
+| `src/screenshots.rs`, `src/screenshots/managed.rs` | Cross-platform screenshot retention. `screenshots.rs` holds the local config (`config.json` + env overrides, duration/size parsing) and re-exports; `managed.rs` holds the managed directory (`<temp>/kmm/screenshots`), strict `kmm-*.png` ownership guard, symlink-safe scanning, `kmm clean`, opportunistic auto-prune, and the `prepare_output` / `prune_after_capture` helpers shared by `kmm screenshot` and the `screenshot` action. Tests live in `src/screenshots_tests.rs`. |
 
 ## Key Invariants
 

@@ -1,3 +1,4 @@
+mod backend;
 mod cancel;
 #[cfg(windows)]
 mod capture;
@@ -85,17 +86,17 @@ fn plain_err(message: String, cancel: &CancelFlag) -> RunError {
 }
 
 #[cfg(windows)]
-type DefaultRunner = Runner<input::SystemMouse, runner::WindowsBackend>;
+type DefaultRunner = Runner<input::SystemMouse, backend::WindowsBackend>;
 #[cfg(not(windows))]
-type DefaultRunner = Runner<input::SystemMouse, runner::UnsupportedBackend>;
+type DefaultRunner = Runner<input::SystemMouse, backend::UnsupportedBackend>;
 
 fn make_runner(cancel: &CancelFlag) -> Result<DefaultRunner, RunError> {
     let mouse = system_mouse().map_err(|e| plain_err(e, cancel))?;
     let engine = InputEngine::new(mouse);
     #[cfg(windows)]
-    let runner = Runner::new(engine, runner::WindowsBackend);
+    let runner = Runner::new(engine, backend::WindowsBackend);
     #[cfg(not(windows))]
-    let runner = Runner::new(engine, runner::UnsupportedBackend);
+    let runner = Runner::new(engine, backend::UnsupportedBackend);
     Ok(runner)
 }
 
@@ -207,12 +208,12 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                     (Some(id), None) => {
                         let target =
                             desktop::resolve_window(&id).map_err(|e| plain_err(e, cancel))?;
-                        let slug = format!("app-{}", target.id);
+                        let slug = screenshots::app_slug(&target.id);
                         (slug, Some(target), None)
                     }
                     (None, Some(mon_id)) => {
                         let mon = monitors.by_id(mon_id).map_err(|e| plain_err(e, cancel))?;
-                        let slug = format!("mon-{}", mon.id);
+                        let slug = screenshots::monitor_slug(mon.id);
                         (slug, None, Some(mon))
                     }
                     (None, None) => {
@@ -229,16 +230,9 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                     }
                 };
 
-                let (resolved_path, managed_cfg) = match output_path {
-                    Some(explicit) => (explicit, None),
-                    None => {
-                        let cfg = screenshots::load_effective_config()
-                            .map_err(|e| plain_err(e, cancel))?;
-                        let path = screenshots::allocate_managed_path(&cfg.dir, &target_slug)
-                            .map_err(|e| plain_err(e, cancel))?;
-                        (path, Some(cfg))
-                    }
-                };
+                let (resolved_path, managed_cfg) =
+                    screenshots::prepare_output(output_path, &target_slug)
+                        .map_err(|e| plain_err(e, cancel))?;
 
                 let meta = if let Some(target) = app_target {
                     capture::capture_window_to_file(
@@ -262,21 +256,10 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                     .map_err(|e| plain_err(e, cancel))?
                 };
 
-                let pruned = if let Some(cfg) = managed_cfg
-                    && !no_cleanup
-                {
-                    let (removed, warnings) = screenshots::auto_prune_best_effort(
-                        &cfg.dir,
-                        cfg.policy,
-                        &resolved_path,
-                        cancel,
-                    );
-                    for warning in warnings {
-                        eprintln!("WARN: {warning}");
-                    }
-                    Some(removed)
-                } else {
+                let pruned = if no_cleanup {
                     None
+                } else {
+                    screenshots::prune_after_capture(managed_cfg.as_ref(), &resolved_path, cancel)
                 };
 
                 output::format_screenshot(&meta, pruned, mode).map_err(|e| plain_err(e, cancel))
@@ -355,19 +338,13 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
         }
 
         Command::Wait { ms } => {
-            if ms > schema::MAX_WAIT_MS {
-                return Err(plain_err(
-                    format!("Wait duration must be <= {} ms", schema::MAX_WAIT_MS),
-                    cancel,
-                ));
-            }
             let started = std::time::Instant::now();
-            cancel::sleep_cancellable(std::time::Duration::from_millis(ms), cancel)
-                .map_err(|e| plain_err(e, cancel))?;
+            let (compact, verbose) =
+                runner::wait_step(ms, cancel).map_err(|e| plain_err(e, cancel))?;
             let trace = runner::StepTrace {
                 action: "wait".into(),
-                compact: format!("OK waited {ms}ms"),
-                verbose: format!("wait {ms}ms"),
+                compact,
+                verbose,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             };
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))

@@ -597,7 +597,7 @@ mod tests {
             removed_bytes: 2_048,
             remaining_files: 2,
             remaining_bytes: 4_096,
-            files: vec![crate::screenshots::CleanFileEntry {
+            files: vec![crate::screenshots::managed::CleanFileEntry {
                 path: "/tmp/shots/kmm-1.png".into(),
                 bytes: 2_048,
                 age_secs: 120,
