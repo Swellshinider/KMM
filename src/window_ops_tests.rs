@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(windows)]
 fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
     Rect {
         x,
@@ -9,6 +10,7 @@ fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn classifies_minimized_maximized_normal_and_every_slot() {
     let work = rect(0, 0, 2560, 1440);
@@ -32,6 +34,7 @@ fn classifies_minimized_maximized_normal_and_every_slot() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn snap_matching_tolerates_frame_rounding_but_not_real_offsets() {
     let work = rect(0, 0, 2560, 1440);
@@ -45,6 +48,7 @@ fn snap_matching_tolerates_frame_rounding_but_not_real_offsets() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn classification_follows_monitors_at_negative_origins_and_odd_sizes() {
     let work = rect(-1080, 40, 1080, 1841);

@@ -152,9 +152,11 @@ pub(crate) fn parse_window_size(raw: &str) -> Result<[u32; 2], String> {
     let invalid = || format!("Invalid size '{raw}': expected WIDTHxHEIGHT (e.g. 800x600)");
     let (w, h) = raw.split_once(['x', 'X']).ok_or_else(invalid)?;
     let edge = |s: &str| {
-        s.trim()
-            .parse::<u32>()
-            .ok()
+        let s = s.trim();
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
             .filter(|v| (1..=MAX_WINDOW_EDGE_PX).contains(v))
             .ok_or_else(invalid)
     };
@@ -586,6 +588,7 @@ mod tests {
             &["window", "1a", "resize", "800"][..],
             &["window", "1a", "resize", "0x600"],
             &["window", "1a", "resize", "800x99999"],
+            &["window", "1a", "resize", "+800x600"],
             &["window", "1a", "snap", "middle"],
             &["window", "1a", "snap"],
             &["window", "not-hex", "unsnap"],

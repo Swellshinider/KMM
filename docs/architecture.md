@@ -29,5 +29,5 @@ keyboard, screenshot retention/cleanup, and config commands compile cross-platfo
 
 - **Stateless safety**: window IDs are stable hex `HWND` handles rather than volatile list indices, and `resolve_window` verifies window eligibility, process lifetime, and geometry before acting.
 - **Upfront batch validation**: `kmm run` validates the entire JSON payload (unknown fields, bounds, key names, text constraints) before executing step 1.
-- **Fail-fast, no automatic retries**: if step `N` fails or is cancelled, execution halts immediately, releases any held mouse buttons or modifier keys defensively, and reports the exact failing step on `stderr`.
+- **Fail-fast, no automatic retries**: if step `N` fails or is cancelled, execution halts immediately, releases any held mouse buttons or modifier keys defensively, and reports the exact failing step on `stderr`. The one bounded exception is the idempotent foreground request before each `snap`/`unsnap` key (up to 5 attempts); input is never re-sent.
 - **1:1 coordinate parity**: screenshots preserve native pixel dimensions by default so pixel coordinates read from a window or monitor capture map directly to `--app <id>` or `--monitor <id>`.

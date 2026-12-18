@@ -5,6 +5,7 @@ use std::{collections::VecDeque, fmt};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 use crate::motion::Rect;
 
 /// Message of a denied foreground request; the only failure `snap`/`unsnap` retries.
@@ -12,6 +13,7 @@ pub(crate) const FOCUS_DENIED: &str =
     "Windows denied focus or the selected window did not become foreground within 2s";
 
 /// Pixels of slack when matching a window to a snap rectangle (DWM frame rounding).
+#[cfg(windows)]
 const SNAP_TOLERANCE_PX: i32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -99,6 +101,7 @@ impl WindowOp {
     }
 }
 
+#[cfg(windows)]
 fn slot_rect(slot: SnapSlot, work: Rect) -> Rect {
     let (hw, hh) = (work.width / 2, work.height / 2);
     let (rw, rh) = (work.width - hw, work.height - hh);
@@ -121,6 +124,7 @@ fn slot_rect(slot: SnapSlot, work: Rect) -> Rect {
 
 /// Windows exposes no "is snapped" flag, so docking is inferred by matching the visible
 /// frame against the halves and quarters of the monitor work area.
+#[cfg(windows)]
 pub(crate) fn classify(bounds: Rect, work: Rect, minimized: bool, maximized: bool) -> WindowState {
     if minimized {
         return WindowState::Minimized;

@@ -10,7 +10,7 @@
 
 ## Focus Verification
 
-- `kmm focus <app_id>` validates the handle and process identity, restores minimized windows with `ShowWindowAsync(SW_RESTORE)`, calls `SetForegroundWindow`, and polls `GetForegroundWindow()` for up to 2 seconds.
+- `kmm focus <app_id>` validates the handle and process identity, restores minimized windows with `ShowWindowAsync(SW_RESTORE)`, calls `SetForegroundWindow` (after briefly attaching input to the current foreground thread with `AttachThreadInput`, since a plain request is denied while another process such as Snap Assist owns the foreground), and polls `GetForegroundWindow()` for up to 2 seconds.
 - Windows foreground-lock or elevation denials fail explicitly instead of silently claiming success.
 
 ## Window State and Snapping

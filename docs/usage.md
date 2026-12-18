@@ -60,12 +60,12 @@ kmm window <app_id> snap <left|right|top-left|top-right|bottom-left|bottom-right
 kmm window <app_id> unsnap
 ```
 
-Each command prints `OK window <id> <state>` with the state read back after the change, and fails (never retries) if the window does not reach it within 2 seconds.
+Each command prints `OK window <id> <state>` with the state read back after the change, and fails if the window does not reach it (2 seconds for the window API, 5 seconds after a `snap`/`unsnap` key).
 
 - `minimize`, `maximize`, and `restore` use the window API. `restore` leaves a normal or docked window unchanged; use `unsnap` for docked windows.
 - `resize` sets the **visible frame** in physical pixels (the `Size` shown by `kmm apps` and in window screenshots). It refuses minimized or maximized windows, and fails if the app enforces a different size (minimum or fixed size).
-- `snap` and `unsnap` drive the real Windows snap with `Win`+arrow keys: KMM focuses the window before every key, sends one combo, and verifies the resulting state before the next key. Sequences follow a table verified on Windows 11 build 26200 (single monitor); Before each key, a denied foreground request is retried automatically (up to 5 attempts) and the result is awaited up to 5 s; the key itself is never re-sent. `unsnap` (also valid from `maximized`) returns the window to its pre-snap size. A minimized window is restored first.
-- Snap Assist takes the foreground after docking; KMM waits for it between steps and tries to hand the foreground back at the end (best effort). Run `focus` before further input. Keys cannot reach elevated windows; that surfaces as a state mismatch error.
+- `snap` and `unsnap` drive the real Windows snap with `Win`+arrow keys: KMM focuses the window before every key, sends one combo, and verifies the resulting state before the next key. Sequences follow a table verified on Windows 11 build 26200 (single monitor). Before each key, a denied foreground request is retried automatically (up to 5 attempts) and the result is awaited up to 5 s; the key itself is never re-sent, and the final state must equal the requested one. `unsnap` (also valid from `maximized`) returns the window to its pre-snap size. A minimized window is restored first. A window you placed by hand exactly on a slot reads as docked, so `unsnap` may move it instead of leaving it: the step then fails with a state mismatch.
+- Snap Assist takes the foreground after docking; KMM waits for it between steps and tries to hand the foreground back at the end (best effort). If the foreground could not be handed back, the step still succeeds but prints `(not foreground; run focus before further input)`; run `focus` before further input in that case. Keys cannot reach elevated windows; that surfaces as a state mismatch error.
 
 ### Window Focus, Screenshots, and Cleanup
 

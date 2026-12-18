@@ -426,22 +426,23 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         size: Option<[u32; 2]>,
         slot: Option<SnapSlot>,
         cancel: &CancelFlag,
-    ) -> Result<WindowState, String> {
+    ) -> Result<(WindowState, bool), String> {
         match op {
             WindowOp::Snap => self.snap_to(id, slot.ok_or("snap requires a slot")?.state(), cancel),
             WindowOp::Unsnap => self.snap_to(id, WindowState::Normal, cancel),
-            _ => self.backend.window_op(id, op, size, cancel),
+            _ => Ok((self.backend.window_op(id, op, size, cancel)?, true)),
         }
     }
 
     /// Walks the verified Win+Arrow path to `goal`. Each key goes to a freshly focused target
     /// and its result is checked before the next one; any mismatch fails without retrying.
+    /// Returns the final state and whether the target owns the foreground again.
     fn snap_to(
         &mut self,
         id: &str,
         goal: WindowState,
         cancel: &CancelFlag,
-    ) -> Result<WindowState, String> {
+    ) -> Result<(WindowState, bool), String> {
         let mut state = self.backend.window_state(id)?;
         if state == WindowState::Minimized {
             state = self
@@ -457,17 +458,20 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             // so the next focus request is not overridden by it.
             sleep_cancellable(SNAP_SETTLE, cancel)?;
         }
+        // Snap Assist can take the foreground after docking. Handing it back is best effort
+        // (Windows may deny it) and is reported to the caller; only cancellation aborts here.
+        let mut foreground = true;
         if !path.is_empty() {
-            // Snap Assist can take the foreground after docking. Handing it back is best effort
-            // (Windows may deny it); the docked state is already verified, so only cancellation
-            // aborts here. Use `focus` before further input.
-            if let Err(err) = self.backend.focus_app(id, cancel)
-                && cancel.is_cancelled()
-            {
-                return Err(err);
+            foreground = self.backend.focus_app(id, cancel).is_ok();
+            if !foreground && cancel.is_cancelled() {
+                return Err("Window operation cancelled".into());
             }
         }
-        self.backend.window_state(id)
+        let last = self.backend.window_state(id)?;
+        if last != goal {
+            return Err(format!("Window {id} ended {last}, expected {goal}"));
+        }
+        Ok((last, foreground))
     }
 
     /// Retries only a *denied* foreground request (idempotent, no side effects), up to
@@ -475,25 +479,23 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
     /// such as a closed window, fails immediately.
     fn focus_with_retries(&self, id: &str, cancel: &CancelFlag) -> Result<(), String> {
         for attempt in 1..=FOCUS_ATTEMPTS {
-            let focused = self.backend.focus_app(id, cancel).and_then(|_| {
-                sleep_cancellable(FOCUS_STABLE, cancel)?;
-                match self.backend.is_foreground(id)? {
-                    true => Ok(()),
-                    false => Err(FOCUS_DENIED.to_string()),
-                }
-            });
-            match focused {
-                Ok(()) => return Ok(()),
-                Err(err) if err == FOCUS_DENIED && !cancel.is_cancelled() => {
-                    if attempt == FOCUS_ATTEMPTS {
-                        return Err(format!("{err} (after {FOCUS_ATTEMPTS} attempts)"));
+            let reason = match self.backend.focus_app(id, cancel) {
+                Ok(_) => {
+                    sleep_cancellable(FOCUS_STABLE, cancel)?;
+                    if self.backend.is_foreground(id)? {
+                        return Ok(());
                     }
-                    sleep_cancellable(SNAP_SETTLE, cancel)?;
+                    "the window lost the foreground right after it was focused".to_string()
                 }
+                Err(err) if err == FOCUS_DENIED && !cancel.is_cancelled() => err,
                 Err(err) => return Err(err),
+            };
+            if attempt == FOCUS_ATTEMPTS {
+                return Err(format!("{reason} (after {FOCUS_ATTEMPTS} attempts)"));
             }
+            sleep_cancellable(SNAP_SETTLE, cancel)?;
         }
-        unreachable!("the last attempt returns")
+        Err("No focus attempts configured".into())
     }
 
     fn await_state(
@@ -510,7 +512,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "Window {id} is {actual}, expected {expected} after the key press within {STATE_WAIT:?}"
+                    "Window {id} is {actual}, expected {expected} after the key press within {STATE_WAIT:?} (a window placed by hand on a slot reads as docked and may not follow the snap keys)"
                 ));
             }
             sleep_cancellable(Duration::from_millis(30), cancel)?;
@@ -537,10 +539,15 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 slot,
             } => {
                 let id = normalize_app_id(value)?;
-                let state = self.window_action(&id, *op, *size, *slot, cancel)?;
+                let (state, foreground) = self.window_action(&id, *op, *size, *slot, cancel)?;
+                let note = if foreground {
+                    ""
+                } else {
+                    " (not foreground; run focus before further input)"
+                };
                 Ok((
-                    format!("OK window {id} {state}"),
-                    format!("window app:{id} {} -> {state}", op.as_str()),
+                    format!("OK window {id} {state}{note}"),
+                    format!("window app:{id} {} -> {state}{note}", op.as_str()),
                 ))
             }
             ActionSpec::Move {
@@ -976,6 +983,10 @@ mod tests {
         window_ops: std::sync::Mutex<Vec<(WindowOp, Option<[u32; 2]>)>>,
         /// Number of upcoming `focus_app` calls that fail with a denial.
         focus_denials: std::sync::Mutex<u32>,
+        /// Successful `focus_app` calls allowed before every later one is denied.
+        focus_budget: std::sync::Mutex<Option<usize>>,
+        /// Number of upcoming `is_foreground` answers that are `false`.
+        foreground_misses: std::sync::Mutex<u32>,
     }
 
     impl FakeBackend {
@@ -1019,6 +1030,8 @@ mod tests {
                 states: std::sync::Mutex::new([WindowState::Normal].into()),
                 window_ops: std::sync::Mutex::new(Vec::new()),
                 focus_denials: std::sync::Mutex::new(0),
+                focus_budget: std::sync::Mutex::new(None),
+                foreground_misses: std::sync::Mutex::new(0),
             }
         }
 
@@ -1052,7 +1065,16 @@ mod tests {
                 *denials -= 1;
                 return Err(FOCUS_DENIED.into());
             }
-            self.focused.lock().unwrap().push(norm.clone());
+            let mut focused = self.focused.lock().unwrap();
+            if self
+                .focus_budget
+                .lock()
+                .unwrap()
+                .is_some_and(|budget| focused.len() >= budget)
+            {
+                return Err(FOCUS_DENIED.into());
+            }
+            focused.push(norm.clone());
             Ok(norm)
         }
 
@@ -1069,6 +1091,11 @@ mod tests {
         }
 
         fn is_foreground(&self, id: &str) -> Result<bool, String> {
+            let mut misses = self.foreground_misses.lock().unwrap();
+            if *misses > 0 {
+                *misses -= 1;
+                return Ok(false);
+            }
             Ok(self.apps.contains_key(id))
         }
 
@@ -1081,11 +1108,13 @@ mod tests {
         ) -> Result<WindowState, String> {
             self.window_state(id)?;
             self.window_ops.lock().unwrap().push((op, size));
-            Ok(match op {
+            let result = match op {
                 WindowOp::Minimize => WindowState::Minimized,
                 WindowOp::Maximize => WindowState::Maximized,
                 _ => WindowState::Normal,
-            })
+            };
+            self.script(&[result]);
+            Ok(result)
         }
 
         fn screenshot_app(
@@ -1311,6 +1340,74 @@ mod tests {
         assert!(err.message.contains("after 5 attempts"), "{}", err.message);
         assert_eq!(win_arrow_presses(&state), 0);
         assert_eq!(*runner.backend.focus_denials.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn focus_that_is_lost_right_after_it_succeeds_is_retried_before_the_key() {
+        let (mut runner, state) = setup();
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left]);
+        *runner.backend.foreground_misses.lock().unwrap() = 2;
+        window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap();
+        assert_eq!(win_arrow_presses(&state), 1);
+        // 3 focus attempts for the key + the final best-effort refocus
+        assert_eq!(runner.backend.focused.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn snap_reports_when_the_foreground_could_not_be_restored() {
+        let (mut runner, _state) = setup();
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left]);
+        *runner.backend.focus_budget.lock().unwrap() = Some(1);
+        let trace = window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap();
+        assert_eq!(
+            trace.compact,
+            "OK window 1a04f2 left (not foreground; run focus before further input)"
+        );
+    }
+
+    #[test]
+    fn snap_fails_when_the_final_state_is_not_the_goal() {
+        let (mut runner, state) = setup();
+        // the key's result is verified, then the window drifts back before the final read
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left, WindowState::Normal]);
+        let err =
+            window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap_err();
+        assert!(
+            err.message.contains("ended normal, expected left"),
+            "{}",
+            err.message
+        );
+        assert_eq!(win_arrow_presses(&state), 1);
+    }
+
+    #[test]
+    fn cancellation_during_snap_sends_no_key() {
+        let (mut runner, state) = setup();
+        runner.backend.script(&[WindowState::Normal]);
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let action = ActionSpec::Window {
+            value: "1a04f2".into(),
+            op: WindowOp::Snap,
+            size: None,
+            slot: Some(SnapSlot::Left),
+        };
+        let err = runner
+            .run_action(
+                &action,
+                &Target::DefaultPrimary,
+                ExecutionMode::Instant,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(err.cancelled, "{}", err.message);
+        assert_eq!(win_arrow_presses(&state), 0);
     }
 
     #[test]

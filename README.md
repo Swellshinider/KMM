@@ -1,9 +1,10 @@
 <h1 align="center">Kernel Mouse Move (kmm)</h1>
 
 A standalone Rust CLI for local desktop automation. It discovers monitors and
-windows, focuses windows, minimizes/maximizes/resizes/snaps them, captures native 1:1 PNG screenshots, moves the cursor
-along smooth curved paths, clicks, holds, drags, scrolls, types text, sends key
-combos, and runs multi-step JSON automations — with zero server setup and
+windows, focuses windows, minimizes/maximizes/resizes/snaps them, captures
+native 1:1 PNG screenshots, moves the cursor along smooth curved paths, clicks,
+holds, drags, scrolls, types text, sends key combos, and runs multi-step JSON
+automations — with zero server setup and
 compact, token-efficient output by default.
 
 Smooth movement is not a guarantee of human origin or undetectable input.

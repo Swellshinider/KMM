@@ -493,6 +493,9 @@ pub(crate) fn apply_window_op(
 ) -> Result<WindowState, String> {
     use crate::window_ops::WindowOp;
     let before = window_state(target)?;
+    if cancel.is_cancelled() {
+        return Err("Window operation cancelled".into());
+    }
     let hwnd = target.hwnd as HWND;
     let show = |command| {
         // SAFETY: target identity was just verified; the request is asynchronous and may be refused.
