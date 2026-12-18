@@ -1,3 +1,4 @@
+mod backend;
 mod cancel;
 #[cfg(windows)]
 mod capture;
@@ -85,17 +86,17 @@ fn plain_err(message: String, cancel: &CancelFlag) -> RunError {
 }
 
 #[cfg(windows)]
-type DefaultRunner = Runner<input::SystemMouse, runner::WindowsBackend>;
+type DefaultRunner = Runner<input::SystemMouse, backend::WindowsBackend>;
 #[cfg(not(windows))]
-type DefaultRunner = Runner<input::SystemMouse, runner::UnsupportedBackend>;
+type DefaultRunner = Runner<input::SystemMouse, backend::UnsupportedBackend>;
 
 fn make_runner(cancel: &CancelFlag) -> Result<DefaultRunner, RunError> {
     let mouse = system_mouse().map_err(|e| plain_err(e, cancel))?;
     let engine = InputEngine::new(mouse);
     #[cfg(windows)]
-    let runner = Runner::new(engine, runner::WindowsBackend);
+    let runner = Runner::new(engine, backend::WindowsBackend);
     #[cfg(not(windows))]
-    let runner = Runner::new(engine, runner::UnsupportedBackend);
+    let runner = Runner::new(engine, backend::UnsupportedBackend);
     Ok(runner)
 }
 
