@@ -12,6 +12,7 @@ without running a centralized server.
 ## Implemented Scope
 
 - **Discovery**: `kmm monitors`, `kmm apps [monitor_id]` (alias `windows`), `kmm cursor`, `kmm actions`.
+- **Window state (Windows)**: `kmm window <app_id> minimize|maximize|restore|resize <WxH>|snap <slot>|unsnap` and the JSON `window` action; `kmm apps` reports `State` (`normal`, `minimized`, `maximized`, or a docked slot).
 - **Window & Capture (Windows)**: `kmm focus <app_id>`, `kmm screenshot <app_id> [-o <path>]`, `kmm screenshot --monitor <id> [-o <path>]` (native 1:1 default, optional `--crop`, `--max-size`, and `--no-cleanup`; omitting `-o` stores in KMM's managed temp directory with opportunistic auto-prune).
 - **Screenshot Cleanup & Config (cross-platform)**: `kmm clean` (`--all`, `--policy`, `--older-than`, `--keep`, `--max-size`, `--dry-run`) and `kmm config` (`show`, `set`, `reset` for age/count/size limits and managed directory, plus env overrides).
 - **Actions**: `move`, `click`, `double-click`, `move-click`, `hold`, `drag`, `scroll-up`, `scroll-down`, `type`, `key`, `wait`.
@@ -32,4 +33,4 @@ without running a centralized server.
 - Window IDs are stable lowercase hex `HWND` handles rather than volatile list indices.
 - Coordinate targets default to monitor `1`; `--monitor <id>` and `--app <id>` translate relative coordinates to virtual desktop coordinates; `--abs` accepts raw virtual desktop coordinates.
 - Scroll uses wheel steps (`1..=100`); pixel-based scroll is deferred until demanded.
-- Preserve Windows privilege boundaries, `Ctrl+C` and `Ctrl+Alt+F9` cancellation, defensive button/modifier release, and no automatic retry of uncertain actions.
+- Preserve Windows privilege boundaries, `Ctrl+C` and `Ctrl+Alt+F9` cancellation, defensive button/modifier release, and no automatic retry of uncertain actions. The only bounded retry is the idempotent foreground request before each `snap`/`unsnap` key (5 attempts); input is never re-sent.

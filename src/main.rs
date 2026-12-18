@@ -15,6 +15,7 @@ mod screenshots;
 #[cfg(windows)]
 mod system_mouse;
 mod typing;
+mod window_ops;
 
 #[cfg(test)]
 mod test_support;
@@ -174,6 +175,21 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 let _ = app_id;
                 Err(plain_err("focus currently requires Windows".into(), cancel))
             }
+        }
+
+        Command::Window { app_id, op } => {
+            #[cfg(windows)]
+            let _hotkey = start_emergency_hotkey(cancel);
+            let (op, size, slot) = op.parts();
+            let action = ActionSpec::Window {
+                value: app_id,
+                op,
+                size,
+                slot,
+            };
+            let mut runner = make_runner(cancel)?;
+            let trace = runner.run_action(&action, &Target::DefaultPrimary, exec_mode, cancel)?;
+            output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
 
         Command::Screenshot {

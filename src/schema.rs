@@ -1,14 +1,16 @@
 use enigo::Button;
 use serde::{Deserialize, Serialize};
 
-use crate::input::{
-    MAX_CHAR_DELAY_MS, MAX_HOLD_MS, MAX_SCROLL_STEPS, MAX_TYPE_CHARS, parse_key_combo,
+use crate::{
+    input::{MAX_CHAR_DELAY_MS, MAX_HOLD_MS, MAX_SCROLL_STEPS, MAX_TYPE_CHARS, parse_key_combo},
+    window_ops::{SnapSlot, WindowOp},
 };
 
 pub(crate) const MAX_DELAY_MS: u64 = 60_000;
 pub(crate) const MAX_WAIT_MS: u64 = 60_000;
 pub(crate) const MIN_MOVE_DURATION_MS: u64 = 100;
 pub(crate) const MAX_MOVE_DURATION_MS: u64 = 5_000;
+pub(crate) const MAX_WINDOW_EDGE_PX: u32 = 32_767;
 
 /// Normalizes and validates a hexadecimal window handle (e.g. `1a04f2` or `0x1A04F2` -> `1a04f2`).
 pub(crate) fn normalize_app_id(raw: &str) -> Result<String, String> {
@@ -112,6 +114,12 @@ pub(crate) enum ActionSpec {
     Focus {
         value: String,
     },
+    Window {
+        value: String,
+        op: WindowOp,
+        size: Option<[u32; 2]>,
+        slot: Option<SnapSlot>,
+    },
     Move {
         value: [i32; 2],
         duration_ms: Option<u64>,
@@ -195,6 +203,7 @@ impl ActionSpec {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Focus { .. } => "focus",
+            Self::Window { .. } => "window",
             Self::Move { .. } => "move",
             Self::Click { .. } => "click",
             Self::DoubleClick { .. } => "double-click",
@@ -220,6 +229,7 @@ impl ActionSpec {
             | Self::Drag { mode, .. }
             | Self::Type { mode, .. } => *mode,
             Self::Focus { .. }
+            | Self::Window { .. }
             | Self::ScrollUp { .. }
             | Self::ScrollDown { .. }
             | Self::Key { .. }
@@ -271,6 +281,31 @@ fn validate_duration(duration_ms: Option<u64>, context: &str) -> Result<(), Stri
     Ok(())
 }
 
+pub(crate) fn validate_window_op(
+    op: WindowOp,
+    size: Option<[u32; 2]>,
+    slot: Option<SnapSlot>,
+    context: &str,
+) -> Result<(), String> {
+    let name = op.as_str();
+    if (op == WindowOp::Resize) != size.is_some() {
+        return Err(format!(
+            "{context}: 'size' is required for resize and only valid there"
+        ));
+    }
+    if (op == WindowOp::Snap) != slot.is_some() {
+        return Err(format!(
+            "{context}: 'slot' is required for snap and only valid there (op '{name}')"
+        ));
+    }
+    if size.is_some_and(|edges| edges.iter().any(|e| !(1..=MAX_WINDOW_EDGE_PX).contains(e))) {
+        return Err(format!(
+            "{context}: size must be between 1x1 and {MAX_WINDOW_EDGE_PX}x{MAX_WINDOW_EDGE_PX}"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_delay(delay_ms: Option<u64>, context: &str) -> Result<(), String> {
     if let Some(ms) = delay_ms
         && ms > MAX_DELAY_MS
@@ -297,6 +332,15 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
             match action {
                 ActionSpec::Focus { value } => {
                     normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
+                }
+                ActionSpec::Window {
+                    value,
+                    op,
+                    size,
+                    slot,
+                } => {
+                    normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
+                    validate_window_op(*op, *size, *slot, &ctx)?;
                 }
                 ActionSpec::Move {
                     duration_ms,
@@ -477,6 +521,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_every_window_op() {
+        let json = r#"{ "automations": [{ "actions": [
+            { "type": "window", "value": "0x1A", "op": "minimize" },
+            { "type": "window", "value": "1a", "op": "maximize" },
+            { "type": "window", "value": "1a", "op": "restore" },
+            { "type": "window", "value": "1a", "op": "resize", "size": [800, 600] },
+            { "type": "window", "value": "1a", "op": "snap", "slot": "bottom-right" },
+            { "type": "window", "value": "1a", "op": "unsnap" }
+        ] }] }"#;
+        assert_eq!(
+            parse_and_validate(json).unwrap().automations[0]
+                .actions
+                .len(),
+            6
+        );
+    }
+
+    #[test]
     fn rejects_invalid_schemas_before_execution() {
         for bad in [
             r#"{ "automations": [] }"#,
@@ -492,6 +554,15 @@ mod tests {
             r#"{ "mode": "turbo", "automations": [{ "actions": [{ "type": "wait", "value": 10 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "type", "value": "hi", "mode": "fast" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "screenshot", "output": "   " }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize", "size": [0, 5] }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize", "size": [32768, 5] }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize", "size": [800] }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "maximize", "size": [800, 600] }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "snap" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "snap", "slot": "middle" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "minimize", "slot": "left" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "zz", "op": "unsnap" }] }] }"#,
         ] {
             assert!(parse_and_validate(bad).is_err(), "{bad} should fail");
         }

@@ -132,6 +132,7 @@ fn capture_geometry_must_stay_stable_but_focus_can_change() {
         rel_y: 200,
         dpi: 120,
         minimized: false,
+        state: crate::window_ops::WindowState::Normal,
         foreground: false,
         single_monitor: true,
         on_primary: true,

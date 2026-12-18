@@ -21,6 +21,7 @@ keyboard, screenshot retention/cleanup, and config commands compile cross-platfo
 | `src/system_mouse.rs` | Windows mouse sending `MOUSEEVENTF_VIRTUALDESK` absolute moves across all monitors (including negative coordinates); other platforms use Enigo directly. |
 | `src/native.rs` | Windows `ConsoleCtrlGuard` (`SetConsoleCtrlHandler`) and `HotkeyGuard` (`Ctrl+Alt+F9` emergency stop thread). |
 | `src/desktop.rs` | Windows per-monitor DPI-aware monitor enumeration (deterministic `1..N` IDs + refresh rate via `EnumDisplaySettingsW`), eligible window listing with stable lowercase hex `HWND` IDs and monitor-relative coordinates, and verified window focus. |
+| `src/window_ops.rs` | Cross-platform window state model: `WindowState`/`SnapSlot`/`WindowOp`, geometric `classify` (docked slots inferred from the monitor work area), and `snap_path`, a BFS over the verified `Win`+arrow transition graph. `desktop.rs` holds the Windows API half (`apply_window_op`: minimize/maximize/restore/resize); `runner.rs` drives snap/unsnap by focusing, pressing one key combo, and verifying state per step. |
 | `src/capture.rs` | Windows Graphics Capture (`CreateForWindow` and `CreateForMonitor`) with WIC PNG encoding directly to file, native 1:1 resolution by default, optional `--crop` and `--max-size`. |
 | `src/screenshots.rs` | Cross-platform managed screenshot directory (`<temp>/kmm/screenshots`), strict `kmm-*.png` ownership guard, local retention config (`config.json` + env overrides), opportunistic auto-prune, and `kmm clean` / `kmm config` logic. |
 
@@ -28,5 +29,5 @@ keyboard, screenshot retention/cleanup, and config commands compile cross-platfo
 
 - **Stateless safety**: window IDs are stable hex `HWND` handles rather than volatile list indices, and `resolve_window` verifies window eligibility, process lifetime, and geometry before acting.
 - **Upfront batch validation**: `kmm run` validates the entire JSON payload (unknown fields, bounds, key names, text constraints) before executing step 1.
-- **Fail-fast, no automatic retries**: if step `N` fails or is cancelled, execution halts immediately, releases any held mouse buttons or modifier keys defensively, and reports the exact failing step on `stderr`.
+- **Fail-fast, no automatic retries**: if step `N` fails or is cancelled, execution halts immediately, releases any held mouse buttons or modifier keys defensively, and reports the exact failing step on `stderr`. The one bounded exception is the idempotent foreground request before each `snap`/`unsnap` key (up to 5 attempts); input is never re-sent.
 - **1:1 coordinate parity**: screenshots preserve native pixel dimensions by default so pixel coordinates read from a window or monitor capture map directly to `--app <id>` or `--monitor <id>`.

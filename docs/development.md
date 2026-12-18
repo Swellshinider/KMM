@@ -30,7 +30,8 @@ events — never a personal application):
 3. `kmm focus <id>` (verify restoration and foreground activation of the disposable window).
 4. `kmm screenshot <id> -o target/tmp/win.png` and `kmm screenshot --monitor 1 -o target/tmp/mon.png`
    (verify valid PNGs at 1:1 native pixel resolution).
-5. `kmm run -` via stdin exercising `focus`, `move-click`, `type`, `key`, `scroll-down`,
+5. `kmm window <id> restore|maximize|minimize|resize 800x600|snap <slot>|unsnap` and `kmm apps` (verify `State` after each step, and that `unsnap` restores the pre-snap size).
+6. `kmm run -` via stdin exercising `focus`, `move-click`, `type`, `key`, `scroll-down`,
    and `hold` on the disposable window.
 
 The capture backend pins `GraphicsCapture.dll` for the `kmm` process lifetime so
@@ -48,4 +49,5 @@ Report validation evidence separately in three classes:
 ### Not Yet Verified on Real Hardware
 
 - Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
+- Window snapping on multiple monitors, other Windows builds, and elevated windows; `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.

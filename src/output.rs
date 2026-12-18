@@ -45,6 +45,7 @@ type text               | Type text (no control characters)
 key combo               | Press key/shortcut (enter, tab, esc, ctrl+a)
 wait ms                 | Pause for ms milliseconds
 focus app_id            | Restore and focus window by hex id
+window app_id op        | minimize|maximize|restore|resize WxH|snap <slot>|unsnap (slots: left right top-left top-right bottom-left bottom-right)
 screenshot [id] [-o p]  | Save 1:1 PNG of window or --monitor (managed temp dir if -o omitted)
 clean [flags]           | Clean KMM-managed screenshots (--all, --policy, --older-than, --keep, --max-size, --dry-run)
 config [show|set|reset] | View or configure screenshot retention (max-age, max-files, max-size, dir)
@@ -140,30 +141,32 @@ pub(crate) fn format_apps(
         OutputMode::Json => serde_json::to_string(windows).map_err(|e| e.to_string()),
         OutputMode::Compact => {
             let mut out = if filtered_monitor.is_some() {
-                String::from("Id|Name|Position|Size")
+                String::from("Id|Name|Position|Size|State")
             } else {
-                String::from("Id|Monitor|Name|Position|Size")
+                String::from("Id|Monitor|Name|Position|Size|State")
             };
             for w in windows {
                 let pos = format_app_position(w);
                 if filtered_monitor.is_some() {
                     out.push_str(&format!(
-                        "\n{}|{}|{}|{}x{}",
+                        "\n{}|{}|{}|{}x{}|{}",
                         w.id,
                         sanitize_cell(&w.name),
                         pos,
                         w.bounds.width,
-                        w.bounds.height
+                        w.bounds.height,
+                        w.state
                     ));
                 } else {
                     out.push_str(&format!(
-                        "\n{}|{}|{}|{}|{}x{}",
+                        "\n{}|{}|{}|{}|{}x{}|{}",
                         w.id,
                         w.monitor_id,
                         sanitize_cell(&w.name),
                         pos,
                         w.bounds.width,
-                        w.bounds.height
+                        w.bounds.height,
+                        w.state
                     ));
                 }
             }
@@ -171,12 +174,12 @@ pub(crate) fn format_apps(
         }
         OutputMode::Verbose => {
             let mut out = String::from(
-                "Id|Monitor|Name|App|PID|Position|Virtual|Size|DPI|Minimized|Foreground",
+                "Id|Monitor|Name|App|PID|Position|Virtual|Size|DPI|State|Minimized|Foreground",
             );
             for w in windows {
                 let pos = format_app_position(w);
                 out.push_str(&format!(
-                    "\n{}|{}|{}|{}|{}|{}|{},{}|{}x{}|{}|{}|{}",
+                    "\n{}|{}|{}|{}|{}|{}|{},{}|{}x{}|{}|{}|{}|{}",
                     w.id,
                     w.monitor_id,
                     sanitize_cell(&w.name),
@@ -188,6 +191,7 @@ pub(crate) fn format_apps(
                     w.bounds.width,
                     w.bounds.height,
                     w.dpi,
+                    w.state,
                     w.minimized,
                     w.foreground
                 ));
@@ -574,12 +578,13 @@ mod tests {
             rel_y: -32000,
             dpi: 96,
             minimized: true,
+            state: crate::window_ops::WindowState::Minimized,
             foreground: false,
             single_monitor: false,
             on_primary: true,
         }];
         let compact = format_apps(&windows, Some(1), OutputMode::Compact).unwrap();
-        assert!(compact.contains("309e4|Scratch|minimized|199x34"));
+        assert!(compact.contains("309e4|Scratch|minimized|199x34|minimized"));
         assert!(!compact.contains("-32000"));
     }
 

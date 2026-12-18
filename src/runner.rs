@@ -14,9 +14,19 @@ use crate::{
         MouseButton, normalize_app_id,
     },
     typing::DEFAULT_HUMAN_CHAR_DELAY_MS,
+    window_ops::{FOCUS_DENIED, SnapSlot, WindowOp, WindowState, snap_path},
 };
 
 pub(crate) const DEFAULT_BATCH_DELAY_MS: u64 = 50;
+/// Pause after each docked step so Snap Assist can appear before the next focus request.
+const SNAP_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 400 });
+/// How long a key press may take to show its result (read-only polling, generous for slow PCs).
+const STATE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
+/// Attempts for the idempotent foreground request before each key; keys are never re-sent.
+const FOCUS_ATTEMPTS: u32 = 5;
+/// Snap Assist can grab the foreground right after a successful focus; the target must still
+/// own it after this pause before a key is sent.
+const FOCUS_STABLE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 150 });
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -89,6 +99,16 @@ pub(crate) trait PlatformBackend {
     fn resolve_monitor(&self, id: u32) -> Result<ResolvedRect, String>;
     fn resolve_app(&self, id: &str) -> Result<ResolvedRect, String>;
     fn focus_app(&self, id: &str, cancel: &CancelFlag) -> Result<String, String>;
+    fn window_state(&self, id: &str) -> Result<WindowState, String>;
+    fn is_foreground(&self, id: &str) -> Result<bool, String>;
+    /// Minimize, maximize, restore, or resize; returns the settled state.
+    fn window_op(
+        &self,
+        id: &str,
+        op: WindowOp,
+        size: Option<[u32; 2]>,
+        cancel: &CancelFlag,
+    ) -> Result<WindowState, String>;
     fn screenshot_app(
         &self,
         id: &str,
@@ -144,6 +164,28 @@ impl PlatformBackend for WindowsBackend {
         let target = crate::desktop::resolve_window(id)?;
         let info = crate::desktop::focus_window(&target, cancel)?;
         Ok(info.id)
+    }
+
+    fn window_state(&self, id: &str) -> Result<WindowState, String> {
+        crate::desktop::window_state(&crate::desktop::resolve_window(id)?)
+    }
+
+    fn is_foreground(&self, id: &str) -> Result<bool, String> {
+        let target = crate::desktop::resolve_window(id)?;
+        Ok(target
+            .snapshot(&crate::desktop::list_monitors()?)?
+            .foreground)
+    }
+
+    fn window_op(
+        &self,
+        id: &str,
+        op: WindowOp,
+        size: Option<[u32; 2]>,
+        cancel: &CancelFlag,
+    ) -> Result<WindowState, String> {
+        let target = crate::desktop::resolve_window(id)?;
+        crate::desktop::apply_window_op(&target, op, size, cancel)
     }
 
     fn screenshot_app(
@@ -217,6 +259,24 @@ impl PlatformBackend for UnsupportedBackend {
 
     fn focus_app(&self, _id: &str, _cancel: &CancelFlag) -> Result<String, String> {
         Err("Window focus currently requires Windows".into())
+    }
+
+    fn window_state(&self, _id: &str) -> Result<WindowState, String> {
+        Err("Window state currently requires Windows".into())
+    }
+
+    fn is_foreground(&self, _id: &str) -> Result<bool, String> {
+        Err("Window state currently requires Windows".into())
+    }
+
+    fn window_op(
+        &self,
+        _id: &str,
+        _op: WindowOp,
+        _size: Option<[u32; 2]>,
+        _cancel: &CancelFlag,
+    ) -> Result<WindowState, String> {
+        Err("Window management currently requires Windows".into())
     }
 
     fn screenshot_app(
@@ -359,6 +419,106 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         }
     }
 
+    fn window_action(
+        &mut self,
+        id: &str,
+        op: WindowOp,
+        size: Option<[u32; 2]>,
+        slot: Option<SnapSlot>,
+        cancel: &CancelFlag,
+    ) -> Result<(WindowState, bool), String> {
+        match op {
+            WindowOp::Snap => self.snap_to(id, slot.ok_or("snap requires a slot")?.state(), cancel),
+            WindowOp::Unsnap => self.snap_to(id, WindowState::Normal, cancel),
+            _ => Ok((self.backend.window_op(id, op, size, cancel)?, true)),
+        }
+    }
+
+    /// Walks the verified Win+Arrow path to `goal`. Each key goes to a freshly focused target
+    /// and its result is checked before the next one; any mismatch fails without retrying.
+    /// Returns the final state and whether the target owns the foreground again.
+    fn snap_to(
+        &mut self,
+        id: &str,
+        goal: WindowState,
+        cancel: &CancelFlag,
+    ) -> Result<(WindowState, bool), String> {
+        let mut state = self.backend.window_state(id)?;
+        if state == WindowState::Minimized {
+            state = self
+                .backend
+                .window_op(id, WindowOp::Restore, None, cancel)?;
+        }
+        let path = snap_path(state, goal)?;
+        for &(combo, expected) in &path {
+            self.focus_with_retries(id, cancel)?;
+            self.input.key_combo(&parse_key_combo(combo)?, cancel)?;
+            self.await_state(id, expected, cancel)?;
+            // Snap Assist opens a moment after docking and takes the foreground; let it appear
+            // so the next focus request is not overridden by it.
+            sleep_cancellable(SNAP_SETTLE, cancel)?;
+        }
+        // Snap Assist can take the foreground after docking. Handing it back is best effort
+        // (Windows may deny it) and is reported to the caller; only cancellation aborts here.
+        let mut foreground = true;
+        if !path.is_empty() {
+            foreground = self.backend.focus_app(id, cancel).is_ok();
+            if !foreground && cancel.is_cancelled() {
+                return Err("Window operation cancelled".into());
+            }
+        }
+        let last = self.backend.window_state(id)?;
+        if last != goal {
+            return Err(format!("Window {id} ended {last}, expected {goal}"));
+        }
+        Ok((last, foreground))
+    }
+
+    /// Retries only a *denied* foreground request (idempotent, no side effects), up to
+    /// `FOCUS_ATTEMPTS`, pausing so Snap Assist or a slow shell can settle. Anything else,
+    /// such as a closed window, fails immediately.
+    fn focus_with_retries(&self, id: &str, cancel: &CancelFlag) -> Result<(), String> {
+        for attempt in 1..=FOCUS_ATTEMPTS {
+            let reason = match self.backend.focus_app(id, cancel) {
+                Ok(_) => {
+                    sleep_cancellable(FOCUS_STABLE, cancel)?;
+                    if self.backend.is_foreground(id)? {
+                        return Ok(());
+                    }
+                    "the window lost the foreground right after it was focused".to_string()
+                }
+                Err(err) if err == FOCUS_DENIED && !cancel.is_cancelled() => err,
+                Err(err) => return Err(err),
+            };
+            if attempt == FOCUS_ATTEMPTS {
+                return Err(format!("{reason} (after {FOCUS_ATTEMPTS} attempts)"));
+            }
+            sleep_cancellable(SNAP_SETTLE, cancel)?;
+        }
+        Err("No focus attempts configured".into())
+    }
+
+    fn await_state(
+        &self,
+        id: &str,
+        expected: WindowState,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + STATE_WAIT;
+        loop {
+            let actual = self.backend.window_state(id)?;
+            if actual == expected {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Window {id} is {actual}, expected {expected} after the key press within {STATE_WAIT:?} (a window placed by hand on a slot reads as docked and may not follow the snap keys)"
+                ));
+            }
+            sleep_cancellable(Duration::from_millis(30), cancel)?;
+        }
+    }
+
     fn exec_action(
         &mut self,
         action: &ActionSpec,
@@ -371,6 +531,24 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             ActionSpec::Focus { value } => {
                 let id = self.backend.focus_app(value, cancel)?;
                 Ok((format!("OK focused {id}"), format!("focus app:{id}")))
+            }
+            ActionSpec::Window {
+                value,
+                op,
+                size,
+                slot,
+            } => {
+                let id = normalize_app_id(value)?;
+                let (state, foreground) = self.window_action(&id, *op, *size, *slot, cancel)?;
+                let note = if foreground {
+                    ""
+                } else {
+                    " (not foreground; run focus before further input)"
+                };
+                Ok((
+                    format!("OK window {id} {state}{note}"),
+                    format!("window app:{id} {} -> {state}{note}", op.as_str()),
+                ))
             }
             ActionSpec::Move {
                 value,
@@ -800,6 +978,15 @@ mod tests {
         monitors: HashMap<u32, ResolvedRect>,
         apps: HashMap<String, ResolvedRect>,
         focused: std::sync::Mutex<Vec<String>>,
+        /// Scripted `window_state` answers; the last one repeats.
+        states: std::sync::Mutex<std::collections::VecDeque<WindowState>>,
+        window_ops: std::sync::Mutex<Vec<(WindowOp, Option<[u32; 2]>)>>,
+        /// Number of upcoming `focus_app` calls that fail with a denial.
+        focus_denials: std::sync::Mutex<u32>,
+        /// Successful `focus_app` calls allowed before every later one is denied.
+        focus_budget: std::sync::Mutex<Option<usize>>,
+        /// Number of upcoming `is_foreground` answers that are `false`.
+        foreground_misses: std::sync::Mutex<u32>,
     }
 
     impl FakeBackend {
@@ -840,7 +1027,16 @@ mod tests {
                 monitors,
                 apps,
                 focused: std::sync::Mutex::new(Vec::new()),
+                states: std::sync::Mutex::new([WindowState::Normal].into()),
+                window_ops: std::sync::Mutex::new(Vec::new()),
+                focus_denials: std::sync::Mutex::new(0),
+                focus_budget: std::sync::Mutex::new(None),
+                foreground_misses: std::sync::Mutex::new(0),
             }
+        }
+
+        fn script(&self, states: &[WindowState]) {
+            *self.states.lock().unwrap() = states.iter().copied().collect();
         }
     }
 
@@ -864,8 +1060,61 @@ mod tests {
             if !self.apps.contains_key(&norm) {
                 return Err(format!("Window {norm} not found"));
             }
-            self.focused.lock().unwrap().push(norm.clone());
+            let mut denials = self.focus_denials.lock().unwrap();
+            if *denials > 0 {
+                *denials -= 1;
+                return Err(FOCUS_DENIED.into());
+            }
+            let mut focused = self.focused.lock().unwrap();
+            if self
+                .focus_budget
+                .lock()
+                .unwrap()
+                .is_some_and(|budget| focused.len() >= budget)
+            {
+                return Err(FOCUS_DENIED.into());
+            }
+            focused.push(norm.clone());
             Ok(norm)
+        }
+
+        fn window_state(&self, id: &str) -> Result<WindowState, String> {
+            if !self.apps.contains_key(id) {
+                return Err(format!("Window {id} not found"));
+            }
+            let mut states = self.states.lock().unwrap();
+            Ok(if states.len() > 1 {
+                states.pop_front().unwrap()
+            } else {
+                *states.front().unwrap()
+            })
+        }
+
+        fn is_foreground(&self, id: &str) -> Result<bool, String> {
+            let mut misses = self.foreground_misses.lock().unwrap();
+            if *misses > 0 {
+                *misses -= 1;
+                return Ok(false);
+            }
+            Ok(self.apps.contains_key(id))
+        }
+
+        fn window_op(
+            &self,
+            id: &str,
+            op: WindowOp,
+            size: Option<[u32; 2]>,
+            _cancel: &CancelFlag,
+        ) -> Result<WindowState, String> {
+            self.window_state(id)?;
+            self.window_ops.lock().unwrap().push((op, size));
+            let result = match op {
+                WindowOp::Minimize => WindowState::Minimized,
+                WindowOp::Maximize => WindowState::Maximized,
+                _ => WindowState::Normal,
+            };
+            self.script(&[result]);
+            Ok(result)
         }
 
         fn screenshot_app(
@@ -990,6 +1239,223 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("outside app:1a04f2"));
         assert_eq!(state.lock().unwrap().position, (-970, 220));
+    }
+
+    fn window_action(
+        runner: &mut Runner<FakeMouse, FakeBackend>,
+        op: WindowOp,
+        size: Option<[u32; 2]>,
+        slot: Option<SnapSlot>,
+    ) -> Result<StepTrace, RunError> {
+        let action = ActionSpec::Window {
+            value: "1a04f2".into(),
+            op,
+            size,
+            slot,
+        };
+        runner.run_action(
+            &action,
+            &Target::DefaultPrimary,
+            ExecutionMode::Instant,
+            &CancelFlag::new(),
+        )
+    }
+
+    fn win_arrow_presses(
+        state: &std::sync::Arc<std::sync::Mutex<crate::test_support::FakeState>>,
+    ) -> usize {
+        state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Key(enigo::Key::Meta, enigo::Direction::Press)))
+            .count()
+    }
+
+    #[test]
+    fn snap_walks_the_verified_path_focusing_before_each_key() {
+        let (mut runner, state) = setup();
+        // initial, after win+right, after win+up, final read
+        runner.backend.script(&[
+            WindowState::Normal,
+            WindowState::Right,
+            WindowState::TopRight,
+        ]);
+        let trace =
+            window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::TopRight)).unwrap();
+        assert_eq!(trace.compact, "OK window 1a04f2 top-right");
+        assert_eq!(win_arrow_presses(&state), 2);
+        // one focus before each key plus one after docking
+        assert_eq!(runner.backend.focused.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn snap_to_the_current_slot_sends_nothing_and_unsnap_of_normal_is_a_noop() {
+        let (mut runner, state) = setup();
+        runner.backend.script(&[WindowState::Left]);
+        window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap();
+        runner.backend.script(&[WindowState::Normal]);
+        let trace = window_action(&mut runner, WindowOp::Unsnap, None, None).unwrap();
+        assert_eq!(trace.compact, "OK window 1a04f2 normal");
+        assert_eq!(win_arrow_presses(&state), 0);
+        assert!(runner.backend.focused.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsnap_uses_the_opposite_arrow_and_restores_minimized_windows_first() {
+        let (mut runner, state) = setup();
+        // minimized -> (restore op returns Normal) -> goal Normal needs no keys
+        runner.backend.script(&[WindowState::Minimized]);
+        window_action(&mut runner, WindowOp::Unsnap, None, None).unwrap();
+        assert_eq!(
+            runner.backend.window_ops.lock().unwrap().as_slice(),
+            &[(WindowOp::Restore, None)]
+        );
+        assert_eq!(win_arrow_presses(&state), 0);
+
+        runner
+            .backend
+            .script(&[WindowState::Left, WindowState::Normal]);
+        window_action(&mut runner, WindowOp::Unsnap, None, None).unwrap();
+        assert_eq!(win_arrow_presses(&state), 1);
+    }
+
+    #[test]
+    fn denied_focus_is_retried_up_to_five_attempts_but_the_key_is_sent_once() {
+        let (mut runner, state) = setup();
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left]);
+        *runner.backend.focus_denials.lock().unwrap() = 4;
+        let trace = window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap();
+        assert_eq!(trace.compact, "OK window 1a04f2 left");
+        assert_eq!(win_arrow_presses(&state), 1);
+
+        let (mut runner, state) = setup();
+        runner.backend.script(&[WindowState::Normal]);
+        *runner.backend.focus_denials.lock().unwrap() = 9;
+        let err =
+            window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap_err();
+        assert!(err.message.contains("after 5 attempts"), "{}", err.message);
+        assert_eq!(win_arrow_presses(&state), 0);
+        assert_eq!(*runner.backend.focus_denials.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn focus_that_is_lost_right_after_it_succeeds_is_retried_before_the_key() {
+        let (mut runner, state) = setup();
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left]);
+        *runner.backend.foreground_misses.lock().unwrap() = 2;
+        window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap();
+        assert_eq!(win_arrow_presses(&state), 1);
+        // 3 focus attempts for the key + the final best-effort refocus
+        assert_eq!(runner.backend.focused.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn snap_reports_when_the_foreground_could_not_be_restored() {
+        let (mut runner, _state) = setup();
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left]);
+        *runner.backend.focus_budget.lock().unwrap() = Some(1);
+        let trace = window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap();
+        assert_eq!(
+            trace.compact,
+            "OK window 1a04f2 left (not foreground; run focus before further input)"
+        );
+    }
+
+    #[test]
+    fn snap_fails_when_the_final_state_is_not_the_goal() {
+        let (mut runner, state) = setup();
+        // the key's result is verified, then the window drifts back before the final read
+        runner
+            .backend
+            .script(&[WindowState::Normal, WindowState::Left, WindowState::Normal]);
+        let err =
+            window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap_err();
+        assert!(
+            err.message.contains("ended normal, expected left"),
+            "{}",
+            err.message
+        );
+        assert_eq!(win_arrow_presses(&state), 1);
+    }
+
+    #[test]
+    fn cancellation_during_snap_sends_no_key() {
+        let (mut runner, state) = setup();
+        runner.backend.script(&[WindowState::Normal]);
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let action = ActionSpec::Window {
+            value: "1a04f2".into(),
+            op: WindowOp::Snap,
+            size: None,
+            slot: Some(SnapSlot::Left),
+        };
+        let err = runner
+            .run_action(
+                &action,
+                &Target::DefaultPrimary,
+                ExecutionMode::Instant,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(err.cancelled, "{}", err.message);
+        assert_eq!(win_arrow_presses(&state), 0);
+    }
+
+    #[test]
+    fn a_missing_window_is_not_retried() {
+        let (mut runner, state) = setup();
+        let action = ActionSpec::Window {
+            value: "ffff".into(),
+            op: WindowOp::Snap,
+            size: None,
+            slot: Some(SnapSlot::Left),
+        };
+        let err = runner
+            .run_action(
+                &action,
+                &Target::DefaultPrimary,
+                ExecutionMode::Instant,
+                &CancelFlag::new(),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("not found"));
+        assert_eq!(win_arrow_presses(&state), 0);
+    }
+
+    #[test]
+    fn snap_stops_after_a_failed_step_without_retrying() {
+        let (mut runner, state) = setup();
+        // start Normal, then the backend fails while verifying the first key's result.
+        runner.backend.script(&[WindowState::Normal]);
+        let err =
+            window_action(&mut runner, WindowOp::Snap, None, Some(SnapSlot::Left)).unwrap_err();
+        assert!(err.message.contains("expected left"), "{}", err.message);
+        assert_eq!(win_arrow_presses(&state), 1);
+    }
+
+    #[test]
+    fn api_window_ops_pass_through_the_backend() {
+        let (mut runner, _state) = setup();
+        let trace = window_action(&mut runner, WindowOp::Resize, Some([800, 600]), None).unwrap();
+        assert_eq!(trace.compact, "OK window 1a04f2 normal");
+        let trace = window_action(&mut runner, WindowOp::Minimize, None, None).unwrap();
+        assert_eq!(trace.compact, "OK window 1a04f2 minimized");
+        assert_eq!(
+            runner.backend.window_ops.lock().unwrap().as_slice(),
+            &[
+                (WindowOp::Resize, Some([800, 600])),
+                (WindowOp::Minimize, None)
+            ]
+        );
     }
 
     #[test]

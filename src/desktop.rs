@@ -15,20 +15,27 @@ use windows_sys::Win32::{
         },
     },
     System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
             EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
             GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_RESTORE, SetForegroundWindow,
-            ShowWindowAsync, WS_EX_TOOLWINDOW,
+            IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_MINIMIZE,
+            SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
+            SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
         },
     },
 };
 
-use crate::{cancel::CancelFlag, input::use_physical_pixels, motion::Rect};
+use crate::{
+    cancel::{CancelFlag, sleep_cancellable},
+    input::use_physical_pixels,
+    motion::Rect,
+    window_ops::{WindowState, classify},
+};
 
 const STALE: &str = "Window is closed or unavailable; run 'kmm apps' again";
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,6 +92,7 @@ pub(crate) struct WindowInfo {
     pub rel_y: i32,
     pub dpi: u32,
     pub minimized: bool,
+    pub state: WindowState,
     pub foreground: bool,
     pub single_monitor: bool,
     pub on_primary: bool,
@@ -157,10 +165,11 @@ impl WindowTarget {
         }
         let mut title_buf = [0u16; 301];
         // SAFETY: read-only queries on borrowed handles and a valid title buffer.
-        let (length, minimized, foreground, dpi) = unsafe {
+        let (length, minimized, maximized, foreground, dpi) = unsafe {
             (
                 GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32),
                 IsIconic(hwnd) != 0,
+                IsZoomed(hwnd) != 0,
                 GetForegroundWindow() == hwnd,
                 GetDpiForWindow(hwnd),
             )
@@ -181,6 +190,17 @@ impl WindowTarget {
         } else {
             title.clone()
         };
+        let state = classify(
+            Rect {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width.try_into().unwrap_or(i32::MAX),
+                height: bounds.height.try_into().unwrap_or(i32::MAX),
+            },
+            rect_of(&monitor.monitorInfo.rcWork),
+            minimized,
+            maximized,
+        );
         let single_monitor = !minimized && within(bounds, rect_of(&monitor.monitorInfo.rcMonitor));
         let info = WindowInfo {
             id: self.id.clone(),
@@ -195,6 +215,7 @@ impl WindowTarget {
             rel_y,
             dpi,
             minimized,
+            state,
             foreground,
             single_monitor,
             on_primary: monitor.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
@@ -420,10 +441,7 @@ pub(crate) fn focus_window(
             // SAFETY: read-only query of the still-validated native window.
             if unsafe { IsIconic(hwnd) } == 0 {
                 if !requested {
-                    // SAFETY: supported foreground request; Windows may deny it.
-                    unsafe {
-                        SetForegroundWindow(hwnd);
-                    }
+                    request_foreground(hwnd);
                     requested = true;
                 }
                 // SAFETY: query returns the currently foreground borrowed HWND.
@@ -437,6 +455,156 @@ pub(crate) fn focus_window(
             Ok(None)
         },
     )
+}
+
+const STATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) fn window_state(target: &WindowTarget) -> Result<WindowState, String> {
+    Ok(target.snapshot(&list_monitors()?)?.state)
+}
+
+/// Polls `check` until it yields a value; fails explicitly after 2s without retrying the request.
+fn wait_for<T>(
+    cancel: &CancelFlag,
+    what: &str,
+    mut check: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + STATE_TIMEOUT;
+    loop {
+        if cancel.is_cancelled() {
+            return Err("Window operation cancelled".into());
+        }
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{what} within 2s"));
+        }
+        sleep_cancellable(Duration::from_millis(15), cancel)?;
+    }
+}
+
+/// Minimize, maximize, restore, or resize (visible frame, physical pixels) through the window API.
+pub(crate) fn apply_window_op(
+    target: &WindowTarget,
+    op: crate::window_ops::WindowOp,
+    size: Option<[u32; 2]>,
+    cancel: &CancelFlag,
+) -> Result<WindowState, String> {
+    use crate::window_ops::WindowOp;
+    let before = window_state(target)?;
+    if cancel.is_cancelled() {
+        return Err("Window operation cancelled".into());
+    }
+    let hwnd = target.hwnd as HWND;
+    let show = |command| {
+        // SAFETY: target identity was just verified; the request is asynchronous and may be refused.
+        if unsafe { ShowWindowAsync(hwnd, command) } == 0 {
+            return Err("Cannot change the selected window state".to_string());
+        }
+        Ok(())
+    };
+    let settled = |want: &str, accept: &dyn Fn(WindowState) -> bool| {
+        wait_for(cancel, &format!("Window did not become {want}"), || {
+            let state = window_state(target)?;
+            Ok(accept(state).then_some(state))
+        })
+    };
+    match op {
+        WindowOp::Minimize => {
+            show(SW_MINIMIZE)?;
+            settled("minimized", &|s| s == WindowState::Minimized)
+        }
+        WindowOp::Maximize => {
+            show(SW_MAXIMIZE)?;
+            settled("maximized", &|s| s == WindowState::Maximized)
+        }
+        WindowOp::Restore => match before {
+            WindowState::Minimized | WindowState::Maximized => {
+                show(SW_RESTORE)?;
+                settled("restored", &|s| s != before)
+            }
+            other => Ok(other),
+        },
+        WindowOp::Resize => {
+            let [width, height] = size.ok_or("resize requires a size")?;
+            if matches!(before, WindowState::Minimized | WindowState::Maximized) {
+                return Err(format!("Window is {before}; restore it before resizing"));
+            }
+            resize_visible(hwnd, width, height)?;
+            wait_for(
+                cancel,
+                &format!(
+                    "Window did not reach {width}x{height} (the app may enforce a size limit)"
+                ),
+                || {
+                    let b = window_bounds(hwnd)?;
+                    Ok(((b.width as i64 - i64::from(width)).abs() <= 1
+                        && (b.height as i64 - i64::from(height)).abs() <= 1)
+                        .then_some(()))
+                },
+            )?;
+            window_state(target)
+        }
+        WindowOp::Snap | WindowOp::Unsnap => Err("snap and unsnap are driven by the runner".into()),
+    }
+}
+
+/// Sets the visible-frame size by compensating the invisible resize borders DWM excludes.
+fn resize_visible(hwnd: HWND, width: u32, height: u32) -> Result<(), String> {
+    let mut outer = RECT::default();
+    // SAFETY: valid RECT out-parameter; the handle is only borrowed.
+    if unsafe { GetWindowRect(hwnd, &mut outer) } == 0 {
+        return Err("Cannot read window bounds".into());
+    }
+    let visible = window_bounds(hwnd)?;
+    let grow = |outer: i32, visible: u32, wanted: u32| {
+        i32::try_from(wanted)
+            .ok()
+            .and_then(|w| w.checked_add(outer - i32::try_from(visible).ok()?))
+            .filter(|v| *v > 0)
+            .ok_or("Requested size is out of range")
+    };
+    let w = grow(outer.right - outer.left, visible.width, width)?;
+    let h = grow(outer.bottom - outer.top, visible.height, height)?;
+    // SAFETY: keeps position, z-order and activation; only the size changes.
+    if unsafe {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    } == 0
+    {
+        return Err("Cannot resize the selected window".into());
+    }
+    Ok(())
+}
+
+/// Asks for foreground activation. While another process (for example the Snap Assist
+/// flyout) owns the foreground, Windows denies a plain request, so input is briefly shared
+/// with that thread first; no input is sent. Windows may still deny it.
+fn request_foreground(hwnd: HWND) {
+    // SAFETY: only borrowed handles are queried; the thread attachment is always undone and
+    // the foreground request is a supported API that Windows may refuse.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let their = if foreground.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, ptr::null_mut())
+        };
+        let ours = GetCurrentThreadId();
+        let attached = their != 0 && their != ours && AttachThreadInput(ours, their, 1) != 0;
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(ours, their, 0);
+        }
+    }
 }
 
 fn wide_string(value: &[u16]) -> String {
@@ -574,10 +742,7 @@ fn wait_for_activation(
             return Ok(snapshot);
         }
         if Instant::now() >= deadline {
-            return Err(
-                "Windows denied focus or the selected window did not become foreground within 2s"
-                    .into(),
-            );
+            return Err(crate::window_ops::FOCUS_DENIED.into());
         }
         thread::sleep(Duration::from_millis(8));
     }

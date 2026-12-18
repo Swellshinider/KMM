@@ -4,11 +4,12 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 
 use crate::{
     runner::Target,
-    schema::{CropSpec, ExecutionMode, MouseButton, normalize_app_id},
+    schema::{CropSpec, ExecutionMode, MAX_WINDOW_EDGE_PX, MouseButton, normalize_app_id},
     screenshots::{
         DirSetting, LimitSetting, parse_dir_setting, parse_duration_secs, parse_max_age_setting,
         parse_max_files_setting, parse_max_size_setting, parse_size_bytes,
     },
+    window_ops::{SnapSlot, WindowOp},
 };
 
 #[derive(Debug, Parser)]
@@ -147,6 +148,21 @@ pub(crate) fn parse_crop(raw: &str) -> Result<CropSpec, String> {
     })
 }
 
+pub(crate) fn parse_window_size(raw: &str) -> Result<[u32; 2], String> {
+    let invalid = || format!("Invalid size '{raw}': expected WIDTHxHEIGHT (e.g. 800x600)");
+    let (w, h) = raw.split_once(['x', 'X']).ok_or_else(invalid)?;
+    let edge = |s: &str| {
+        let s = s.trim();
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .filter(|v| (1..=MAX_WINDOW_EDGE_PX).contains(v))
+            .ok_or_else(invalid)
+    };
+    Ok([edge(w)?, edge(h)?])
+}
+
 fn parse_positive_u32(raw: &str) -> Result<u32, String> {
     let value = raw
         .trim()
@@ -176,6 +192,16 @@ pub(crate) enum Command {
         /// Window hex ID (from 'kmm apps')
         #[arg(value_parser = normalize_app_id)]
         app_id: String,
+    },
+
+    /// Minimize, maximize, restore, resize, snap, or unsnap a window by hex ID
+    Window {
+        /// Window hex ID (from 'kmm apps')
+        #[arg(value_parser = normalize_app_id)]
+        app_id: String,
+
+        #[command(subcommand)]
+        op: WindowCommand,
     },
 
     /// Capture a 1:1 PNG screenshot of a window or monitor
@@ -424,6 +450,46 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum WindowCommand {
+    /// Minimize the window
+    Minimize,
+
+    /// Maximize the window
+    Maximize,
+
+    /// Restore a minimized or maximized window
+    Restore,
+
+    /// Resize the visible frame in physical pixels (e.g. 800x600)
+    Resize {
+        #[arg(value_parser = parse_window_size)]
+        size: [u32; 2],
+    },
+
+    /// Dock the window to a half or quarter of its monitor (Win+Arrow)
+    Snap {
+        #[arg(value_enum)]
+        slot: SnapSlot,
+    },
+
+    /// Undock a snapped (or maximized) window back to its previous size
+    Unsnap,
+}
+
+impl WindowCommand {
+    pub(crate) fn parts(&self) -> (WindowOp, Option<[u32; 2]>, Option<SnapSlot>) {
+        match self {
+            Self::Minimize => (WindowOp::Minimize, None, None),
+            Self::Maximize => (WindowOp::Maximize, None, None),
+            Self::Restore => (WindowOp::Restore, None, None),
+            Self::Resize { size } => (WindowOp::Resize, Some(*size), None),
+            Self::Snap { slot } => (WindowOp::Snap, None, Some(*slot)),
+            Self::Unsnap => (WindowOp::Unsnap, None, None),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
     /// Show effective screenshot retention settings and sources
     Show,
@@ -473,6 +539,7 @@ const RUN_JSON_HELP: &str = "\
 JSON schema example:
   {\"delay_ms\":100,\"mode\":\"human\",\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
     {\"type\":\"focus\",\"value\":\"1a04f2\"},
+    {\"type\":\"window\",\"value\":\"1a04f2\",\"op\":\"snap\",\"slot\":\"left\"},
     {\"type\":\"move-click\",\"value\":[123,456],\"button\":\"left\"},
     {\"type\":\"type\",\"value\":\"Hello!\"},
     {\"type\":\"key\",\"value\":\"enter\"},
@@ -486,7 +553,8 @@ JSON schema example:
 Modes (on file, block, or action): \"mode\":\"human\" (default) | \"mode\":\"instant\"
 Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
 Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune
-Action types: focus, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
+Window ops: minimize, maximize, restore, resize (\"size\":[w,h]), snap (\"slot\":left|right|top-left|top-right|bottom-left|bottom-right), unsnap
+Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
 
 #[cfg(test)]
 mod tests {
@@ -496,6 +564,37 @@ mod tests {
         let mut full = vec!["kmm"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full)
+    }
+
+    #[test]
+    fn parses_window_subcommands() {
+        let window = |args: &[&str]| match parse(args).unwrap().command {
+            Command::Window { app_id, op } => (app_id, op.parts()),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            window(&["window", "0x1A", "minimize"]),
+            ("1a".into(), (WindowOp::Minimize, None, None))
+        );
+        assert_eq!(
+            window(&["window", "1a", "resize", "800X600"]).1,
+            (WindowOp::Resize, Some([800, 600]), None)
+        );
+        assert_eq!(
+            window(&["window", "1a", "snap", "top-left"]).1,
+            (WindowOp::Snap, None, Some(SnapSlot::TopLeft))
+        );
+        for bad in [
+            &["window", "1a", "resize", "800"][..],
+            &["window", "1a", "resize", "0x600"],
+            &["window", "1a", "resize", "800x99999"],
+            &["window", "1a", "resize", "+800x600"],
+            &["window", "1a", "snap", "middle"],
+            &["window", "1a", "snap"],
+            &["window", "not-hex", "unsnap"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
