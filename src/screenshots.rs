@@ -720,8 +720,8 @@ pub(crate) fn reset_config() -> Result<EffectiveConfig, String> {
 
 pub(crate) mod managed;
 pub(crate) use managed::{
-    CleanMode, CleanReport, DirUsage, allocate_managed_path, auto_prune_best_effort,
-    clean_managed_dir, managed_dir_usage,
+    CleanMode, CleanReport, DirUsage, app_slug, clean_managed_dir, managed_dir_usage, monitor_slug,
+    prepare_output, prune_after_capture,
 };
 
 #[cfg(test)]

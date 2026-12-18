@@ -5,7 +5,10 @@ use std::{
 };
 
 use super::{
-    managed::{ManagedFile, is_managed_filename, select_candidates},
+    managed::{
+        ManagedFile, allocate_managed_path, auto_prune_best_effort, is_managed_filename,
+        select_candidates,
+    },
     *,
 };
 use crate::cancel::CancelFlag;

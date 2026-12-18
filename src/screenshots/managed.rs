@@ -12,7 +12,7 @@ use std::{
 
 use serde::Serialize;
 
-use super::{FILENAME_SEQ, RetentionPolicy};
+use super::{EffectiveConfig, FILENAME_SEQ, RetentionPolicy, load_effective_config};
 use crate::cancel::CancelFlag;
 
 const MANAGED_PREFIX: &str = "kmm-";
@@ -411,4 +411,43 @@ pub(crate) fn auto_prune_best_effort(
         }
     }
     (removed_count, warnings)
+}
+
+pub(crate) fn app_slug(id: impl std::fmt::Display) -> String {
+    format!("app-{id}")
+}
+
+pub(crate) fn monitor_slug(id: impl std::fmt::Display) -> String {
+    format!("mon-{id}")
+}
+
+/// Picks the capture destination: the explicit user-owned path, or a fresh managed path (plus the
+/// effective config that governs its later auto-prune).
+pub(crate) fn prepare_output(
+    explicit: Option<PathBuf>,
+    slug: &str,
+) -> Result<(PathBuf, Option<EffectiveConfig>), String> {
+    match explicit {
+        Some(path) => Ok((path, None)),
+        None => {
+            let cfg = load_effective_config()?;
+            let path = allocate_managed_path(&cfg.dir, slug)?;
+            Ok((path, Some(cfg)))
+        }
+    }
+}
+
+/// Auto-prunes after a managed capture, warning on stderr. `None` when nothing was managed or
+/// the file is missing; otherwise the number of pruned files.
+pub(crate) fn prune_after_capture(
+    cfg: Option<&EffectiveConfig>,
+    path: &Path,
+    cancel: &CancelFlag,
+) -> Option<usize> {
+    let cfg = cfg.filter(|_| path.exists())?;
+    let (removed, warnings) = auto_prune_best_effort(&cfg.dir, cfg.policy, path, cancel);
+    for warning in warnings {
+        eprintln!("WARN: {warning}");
+    }
+    Some(removed)
 }

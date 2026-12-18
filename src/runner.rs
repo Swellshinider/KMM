@@ -11,6 +11,7 @@ use crate::{
         ActionSpec, AutomationFile, ExecutionMode, MAX_DELAY_MS, MAX_WAIT_MS, MouseButton,
         normalize_app_id,
     },
+    screenshots::{app_slug, monitor_slug, prepare_output, prune_after_capture},
     typing::DEFAULT_HUMAN_CHAR_DELAY_MS,
     window_ops::{FOCUS_DENIED, SnapSlot, WindowOp, WindowState, snap_path},
 };
@@ -91,6 +92,29 @@ pub(crate) struct RunSummary {
 pub(crate) struct RunError {
     pub message: String,
     pub cancelled: bool,
+}
+
+enum ResolvedCaptureTarget {
+    App(String),
+    Monitor(u32),
+}
+
+impl ResolvedCaptureTarget {
+    fn slug(&self) -> String {
+        match self {
+            Self::App(id) => app_slug(id),
+            Self::Monitor(id) => monitor_slug(id),
+        }
+    }
+}
+
+/// Cancellable pause shared by `kmm wait` and the `wait` action; needs no input backend.
+pub(crate) fn wait_step(ms: u64, cancel: &CancelFlag) -> Result<(String, String), String> {
+    if ms > MAX_WAIT_MS {
+        return Err(format!("Wait duration must be <= {MAX_WAIT_MS} ms"));
+    }
+    sleep_cancellable(Duration::from_millis(ms), cancel)?;
+    Ok((format!("OK waited {ms}ms"), format!("wait {ms}ms")))
 }
 
 pub(crate) struct Runner<M: Desktop, B: PlatformBackend> {
@@ -588,13 +612,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 self.input.key_combo(&combo, cancel)?;
                 Ok((format!("OK key {value}"), format!("key {value}")))
             }
-            ActionSpec::Wait { value } => {
-                if *value > MAX_WAIT_MS {
-                    return Err(format!("Wait duration must be <= {MAX_WAIT_MS} ms"));
-                }
-                sleep_cancellable(Duration::from_millis(*value), cancel)?;
-                Ok((format!("OK waited {value}ms"), format!("wait {value}ms")))
-            }
+            ActionSpec::Wait { value } => wait_step(*value, cancel),
             ActionSpec::Screenshot {
                 output,
                 app,
@@ -602,10 +620,6 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 crop,
                 max_size,
             } => {
-                enum ResolvedCaptureTarget {
-                    App(String),
-                    Monitor(u32),
-                }
                 let capture_target = if let Some(app_id) = app.as_deref() {
                     ResolvedCaptureTarget::App(normalize_app_id(app_id)?)
                 } else if let Some(mon_id) = *monitor {
@@ -630,17 +644,10 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                     }
                 }
 
-                let (path_buf, managed_cfg) = if let Some(explicit) = output {
-                    (std::path::PathBuf::from(explicit), None)
-                } else {
-                    let cfg = crate::screenshots::load_effective_config()?;
-                    let slug = match &capture_target {
-                        ResolvedCaptureTarget::App(id) => format!("app-{id}"),
-                        ResolvedCaptureTarget::Monitor(id) => format!("mon-{id}"),
-                    };
-                    let allocated = crate::screenshots::allocate_managed_path(&cfg.dir, &slug)?;
-                    (allocated, Some(cfg))
-                };
+                let (path_buf, managed_cfg) = prepare_output(
+                    output.as_ref().map(std::path::PathBuf::from),
+                    &capture_target.slug(),
+                )?;
 
                 let result = match &capture_target {
                     ResolvedCaptureTarget::App(app_id) => self
@@ -651,23 +658,11 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                         .screenshot_monitor(*mon_id, &path_buf, *crop, *max_size, cancel)?,
                 };
 
-                let pruned_suffix = if let Some(cfg) = managed_cfg
-                    && path_buf.exists()
-                {
-                    let (removed, warnings) = crate::screenshots::auto_prune_best_effort(
-                        &cfg.dir, cfg.policy, &path_buf, cancel,
-                    );
-                    for warning in warnings {
-                        eprintln!("WARN: {warning}");
-                    }
-                    if removed > 0 {
-                        format!(" pruned={removed}")
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
+                let pruned_suffix =
+                    match prune_after_capture(managed_cfg.as_ref(), &path_buf, cancel) {
+                        Some(removed) if removed > 0 => format!(" pruned={removed}"),
+                        _ => String::new(),
+                    };
 
                 Ok((
                     format!("OK {} {}x{}", result.output, result.width, result.height),
