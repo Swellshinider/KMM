@@ -1,7 +1,7 @@
 <h1 align="center">Kernel Mouse Move (kmm)</h1>
 
 A standalone Rust CLI for local desktop automation. It discovers monitors and
-windows, focuses windows, captures native 1:1 PNG screenshots, moves the cursor
+windows, focuses windows, minimizes/maximizes/resizes/snaps them, captures native 1:1 PNG screenshots, moves the cursor
 along smooth curved paths, clicks, holds, drags, scrolls, types text, sends key
 combos, and runs multi-step JSON automations — with zero server setup and
 compact, token-efficient output by default.
@@ -54,13 +54,27 @@ kmm monitors
 # 2|Monitor 2|1080x1920|60Hz
 
 kmm apps 1
-# Id|Name|Position|Size
-# 1a04f2|Google Chrome|0,0|2560x1440
-# 3c08a1|Visual Studio Code|100,100|800x600
+# Id|Name|Position|Size|State
+# 1a04f2|Google Chrome|0,0|2560x1440|maximized
+# 3c08a1|Visual Studio Code|100,100|800x600|normal
 ```
 
 Window IDs are stable lowercase hex handles (`HWND`), avoiding accidental clicks
 on the wrong window if windows open or reorder between commands.
+
+### Manage window state
+
+```sh
+kmm window 1a04f2 maximize        # also: minimize, restore
+kmm window 1a04f2 resize 800x600  # visible frame, physical pixels
+kmm window 1a04f2 snap left       # left right top-left top-right bottom-left bottom-right
+kmm window 1a04f2 unsnap          # back to the pre-snap size
+# OK window 1a04f2 left
+```
+
+`kmm apps` shows each window's `State` (`normal`, `minimized`, `maximized`, or a
+docked slot). Snapping uses the real Windows `Win`+arrow shortcuts with
+per-step verification.
 
 ### Focus and capture screenshots (1:1 native resolution)
 

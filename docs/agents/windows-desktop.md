@@ -13,6 +13,14 @@
 - `kmm focus <app_id>` validates the handle and process identity, restores minimized windows with `ShowWindowAsync(SW_RESTORE)`, calls `SetForegroundWindow`, and polls `GetForegroundWindow()` for up to 2 seconds.
 - Windows foreground-lock or elevation denials fail explicitly instead of silently claiming success.
 
+## Window State and Snapping
+
+- `State` is derived per window: `IsIconic` → `minimized`, `IsZoomed` → `maximized`, otherwise the visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`) is matched, within 6 px, against the left/right halves and four quarters of the monitor work area (`rcWork`). Windows exposes no snapped flag, so this is a geometric inference.
+- `minimize`, `maximize`, and `restore` call `ShowWindowAsync` and poll until the state changes (2 s timeout, no retry). `resize` calls `SetWindowPos` (no move/activate/z-order) with the invisible DWM border compensated, so the visible frame matches the requested size, then verifies it.
+- `snap`/`unsnap` use real `Win`+arrow shortcuts. Verified transitions (Windows 11 build 26200, one monitor): normal ←→ left/right via `Win+←`/`Win+→` (the opposite arrow restores the pre-snap rectangle); left/right ↑/↓ → top/bottom quarter; a quarter's opposite vertical arrow returns to the half; maximized `Win+↓` → normal. Edges that minimize or wrap to another monitor are deliberately not used. KMM focuses the target before each key and checks the resulting state; any mismatch fails without retrying.
+- After docking, Windows opens Snap Assist (an `explorer.exe` window) a few hundred ms later and it takes the foreground. Between steps KMM automatically waits 400 ms for it to appear, then focuses the target again (nothing is delegated to the user); the final refocus is best effort. Foreground requests briefly attach to the current foreground thread (`AttachThreadInput`, no input sent) because a plain request is denied while another process owns the foreground; Windows may still deny it and `focus` then fails explicitly.
+- Slow machines: before each key, a *denied* foreground request is retried up to 5 attempts (400 ms apart), and after each successful focus KMM waits 150 ms and confirms the target still owns the foreground (Snap Assist can take it back right after a focus, which would send the key to the flyout), and the resulting state is polled for up to 5 s. Only these idempotent operations are retried: the `Win`+arrow key is **never** re-sent, because it is state dependent and a second press would dock to the wrong slot. Other failures (closed window, wrong resulting state) fail immediately. Not verified: multiple monitors, other Windows builds, elevated targets (keys are blocked by UIPI).
+
 ## Screenshots
 
 - Uses Windows Graphics Capture (`CreateForWindow` for apps, `CreateForMonitor` for monitors) and encodes PNG directly to disk via WIC.

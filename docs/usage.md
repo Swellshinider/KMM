@@ -47,8 +47,25 @@ kmm actions
 ```
 
 - `kmm monitors` sorts monitors deterministically (primary = `1`, then by `(x, y)`) and prints `Id|Name|Resolution|Refresh Rate`.
-- `kmm apps <monitor_id>` prints `Id|Name|Position|Size` with `Position` relative to that monitor (minimized windows show `minimized` instead of raw off-screen coordinates). Omitting `<monitor_id>` lists all monitors with a `Monitor` column.
+- `kmm apps <monitor_id>` prints `Id|Name|Position|Size|State` with `Position` relative to that monitor (minimized windows show `minimized` instead of raw off-screen coordinates). Omitting `<monitor_id>` lists all monitors with a `Monitor` column.
+- `State` is `normal`, `minimized`, `maximized`, or a docked slot: `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`. Windows has no "is snapped" flag, so docked slots are inferred when the visible frame matches that half/quarter of the monitor work area (within 6 px); a window placed by hand exactly on a slot reads as docked. `--json` exposes the same value as `state`.
 - `Id` is the window's lowercase hex `HWND` (e.g. `1a04f2`). Commands also accept `0x1A04F2`.
+
+### Window State
+
+```sh
+kmm window <app_id> minimize | maximize | restore
+kmm window <app_id> resize <WIDTHxHEIGHT>
+kmm window <app_id> snap <left|right|top-left|top-right|bottom-left|bottom-right>
+kmm window <app_id> unsnap
+```
+
+Each command prints `OK window <id> <state>` with the state read back after the change, and fails (never retries) if the window does not reach it within 2 seconds.
+
+- `minimize`, `maximize`, and `restore` use the window API. `restore` leaves a normal or docked window unchanged; use `unsnap` for docked windows.
+- `resize` sets the **visible frame** in physical pixels (the `Size` shown by `kmm apps` and in window screenshots). It refuses minimized or maximized windows, and fails if the app enforces a different size (minimum or fixed size).
+- `snap` and `unsnap` drive the real Windows snap with `Win`+arrow keys: KMM focuses the window before every key, sends one combo, and verifies the resulting state before the next key. Sequences follow a table verified on Windows 11 build 26200 (single monitor); Before each key, a denied foreground request is retried automatically (up to 5 attempts) and the result is awaited up to 5 s; the key itself is never re-sent. `unsnap` (also valid from `maximized`) returns the window to its pre-snap size. A minimized window is restored first.
+- Snap Assist takes the foreground after docking; KMM waits for it between steps and tries to hand the foreground back at the end (best effort). Run `focus` before further input. Keys cannot reach elevated windows; that surfaces as a state mismatch error.
 
 ### Window Focus, Screenshots, and Cleanup
 
@@ -115,6 +132,7 @@ kmm run - [--delay <ms>] [--mode <human|instant>]   # read JSON from stdin (alia
       "mode": "instant",
       "actions": [
         { "type": "focus", "value": "1a04f2" },
+        { "type": "window", "value": "1a04f2", "op": "snap", "slot": "left" },
         { "type": "move-click", "value": [123, 456], "button": "left", "delay_ms": 50, "mode": "human" },
         { "type": "type", "value": "Hello, World!", "delay_ms": 50 },
         { "type": "key", "value": "enter" },
@@ -128,6 +146,8 @@ kmm run - [--delay <ms>] [--mode <human|instant>]   # read JSON from stdin (alia
   ]
 }
 ```
+
+`window` actions take `"value"` (window id) and `"op"` (`minimize`, `maximize`, `restore`, `resize`, `snap`, `unsnap`); `resize` requires `"size": [width, height]`, `snap` requires `"slot"`, and other ops accept neither. Because the example snaps the window it just focused, coordinates after it must be re-read with `kmm apps`.
 
 Omitting `"output"` on a `"screenshot"` action saves to KMM's managed screenshot directory and runs opportunistic auto-prune, reporting the generated path in the step trace.
 
