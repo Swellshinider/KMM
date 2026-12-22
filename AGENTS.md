@@ -24,7 +24,7 @@ KMM-specific rules:
 
 ## Project context
 
-- [Specification index](docs/agents/specification.md): intent, accepted constraints, and deliverables.
+- [Specification index](docs/agents/specification.md): intent, scope, and accepted constraints.
 - [Architecture](docs/architecture.md)
 - [Usage and JSON schema](docs/usage.md)
 - [Development and validation](docs/development.md)
@@ -32,4 +32,7 @@ KMM-specific rules:
 
 ## Git workflow
 
-Branch, commit, pull request, and approval rules are in [Contributing](docs/contributing.md#branches-and-pull-requests).
+Branch and pull request rules are in [Contributing](docs/contributing.md#branches-and-pull-requests).
+Open pull requests with `gh`, and obtain user authorization before opening or
+merging one; authorization already given for a task remains valid. Do not bypass
+branch protection or required checks.

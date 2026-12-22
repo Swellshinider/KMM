@@ -19,7 +19,5 @@ when reporting evidence. Never automatically retry an uncertain action.
 
 ## Branches and Pull Requests
 
-Create a dedicated branch before making changes on `main`. Explain the behavior
-and validation in the pull request, open it with `gh`, and obtain user
-authorization before opening or merging it. Do not bypass branch protection or
-required checks. Explicit authorization already given for a task remains valid.
+Work on a dedicated branch, not on `main`. Explain the behavior and validation in
+the pull request. A pull request merges after its required checks pass.

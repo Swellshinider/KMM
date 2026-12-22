@@ -48,7 +48,6 @@ kmm click 120,80 --app 1a04f2 --map 800x600:800x600+400,200
 - `--map SWxSH:IWxIH+X,Y` means: `SWxSH` physical pixels starting at `X,Y` inside the target were saved as an `IWxIH` image. It is accepted by `move`, `click`, `double-click`, `move-click`, `hold`, and `drag`, and conflicts with `--abs`. If the area no longer fits the target, the command fails and asks for a new screenshot.
 - The default space follows the target's size at the moment of the action. Take a new screenshot after a resize, snap, or maximize, including in the middle of a batch.
 - `kmm apps` `Position`/`Size`, `kmm monitors` `Resolution`, and `kmm window resize` are physical pixels, not click coordinates.
-- Breaking change in 0.3.0: automations written with native pixel coordinates must be updated when the target is larger than the limits above. Old monitor `1` values still work unchanged with `--abs`; for any other target, add its virtual-desktop origin (`kmm --verbose apps` / `monitors`) first.
 - macOS/Linux have no screenshots, so coordinates there stay unscaled.
 
 ## Subcommands

@@ -4,9 +4,9 @@
 
 ## Validation Commands
 
-CI runs formatting, Clippy, tests, and a release build on GitHub-hosted Windows and
-Linux runners. Do not attach self-hosted runners to this public repository: a pull
-request from a fork could run code on them. macOS is not built or tested in CI:
+CI runs formatting, Clippy, tests, and a release build on Windows and Linux. It
+uses GitHub-hosted runners only, because a pull request from a fork executes its
+code on the runner. macOS is not built or tested in CI:
 
 ```sh
 cargo fmt --all -- --check
@@ -75,6 +75,6 @@ Report validation evidence separately in three classes:
 
 ### Not Yet Verified on Real Hardware
 
-- Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load (checked by hand only during a `hold`).
-- Window snapping on multiple monitors, other Windows builds, and elevated windows. `Ctrl+C`/`Ctrl+Alt+F9` during `snap` is verified only by scripted desktop trial (injected events, one monitor).
+- Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
+- Window snapping on multiple monitors, other Windows builds, and elevated windows; physical `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.

@@ -9,7 +9,7 @@ users to discover monitors and windows, capture token-efficient PNG screenshots,
 execute OS input either as single commands or validated JSON batches —
 without running a centralized server.
 
-## Implemented Scope
+## Scope
 
 - **Discovery**: `kmm monitors`, `kmm apps [monitor_id]` (alias `windows`), `kmm cursor`.
 - **Window state (Windows)**: `kmm window <app_id> minimize|maximize|restore|resize <WxH>|snap <slot>|unsnap` and the JSON `window` action; `kmm apps` reports `State` (`normal`, `minimized`, `maximized`, or a docked slot).
@@ -22,12 +22,10 @@ without running a centralized server.
 - **Output modes**: compact `|`-delimited / short `OK` output by default, `--verbose` for debugging, `--json` for structured consumption.
 - **Agent skill**: [skills/kmm/SKILL.md](../../skills/kmm/SKILL.md), the minimum an agent needs to use `kmm`.
 
-## Deliverables
+## Design Notes
 
-| Deliverable | Status | Document |
-| --- | --- | --- |
-| Windows desktop discovery, focus, capture | Implemented | [windows-desktop.md](windows-desktop.md) |
-| Multi-monitor virtual desktop & relative coords | Implemented | [multi-monitor.md](multi-monitor.md) |
+- [Windows desktop discovery, focus, and capture](windows-desktop.md)
+- [Multi-monitor virtual desktop and relative coordinates](multi-monitor.md)
 
 ## Accepted Constraints
 
@@ -36,5 +34,5 @@ without running a centralized server.
 - Coordinate targets default to monitor `1`; `--monitor <id>` and `--app <id>` translate relative coordinates to virtual desktop coordinates; `--abs` accepts raw virtual desktop coordinates.
 - Relative coordinates are pixels of the target's default screenshot. Its size is a pure function of the target size, so no state is kept; non-default captures print the target and `--map` to pass back. Window and monitor geometry (`apps`, `monitors`, `window resize`) stays in physical pixels.
 - `ui` is read-only and reads element names only, never field values; it never invokes, focuses, or sets anything through UI Automation. It fails after 10 s without an answer instead of retrying.
-- Scroll uses wheel steps (`1..=100`); pixel-based scroll is deferred until demanded.
+- Scroll uses wheel steps (`1..=100`).
 - Preserve Windows privilege boundaries, `Ctrl+C` and `Ctrl+Alt+F9` cancellation, defensive button/modifier release, and no automatic retry of uncertain actions. The only bounded retry is the idempotent foreground request before each `snap`/`unsnap` key (5 attempts); input is never re-sent.
