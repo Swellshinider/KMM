@@ -48,7 +48,7 @@ kmm click 120,80 --app 1a04f2 --map 800x600:800x600+400,200
 - `--map SWxSH:IWxIH+X,Y` means: `SWxSH` physical pixels starting at `X,Y` inside the target were saved as an `IWxIH` image. It is accepted by `move`, `click`, `double-click`, `move-click`, `hold`, and `drag`, and conflicts with `--abs`. If the area no longer fits the target, the command fails and asks for a new screenshot.
 - The default space follows the target's size at the moment of the action. Take a new screenshot after a resize, snap, or maximize, including in the middle of a batch.
 - `kmm apps` `Position`/`Size`, `kmm monitors` `Resolution`, and `kmm window resize` are physical pixels, not click coordinates.
-- Breaking change in 0.3.0: automations written with native pixel coordinates must be updated when the target is larger than the limits above. For a target at `0,0`, `--abs` still takes the old values.
+- Breaking change in 0.3.0: automations written with native pixel coordinates must be updated when the target is larger than the limits above. Old monitor `1` values still work unchanged with `--abs`; for any other target, add its virtual-desktop origin (`kmm --verbose apps` / `monitors`) first.
 - macOS/Linux have no screenshots, so coordinates there stay unscaled.
 
 ## Subcommands
@@ -80,7 +80,7 @@ Each command prints `OK window <id> <state>` with the state read back after the 
 - `minimize`, `maximize`, and `restore` use the window API. `restore` leaves a normal or docked window unchanged; use `unsnap` for docked windows.
 - `resize` sets the **visible frame** in physical pixels (the `Size` shown by `kmm apps`). It refuses minimized or maximized windows, and fails if the app enforces a different size (minimum or fixed size).
 - `snap` and `unsnap` drive the real Windows snap with `Win`+arrow keys: KMM focuses the window before every key, sends one combo, and verifies the resulting state before the next key. Sequences follow a table verified on Windows 11 build 26200 (single monitor). Before each key, a denied foreground request is retried automatically (up to 5 attempts) and the result is awaited up to 5 s; the key itself is never re-sent, and the final state must equal the requested one. `unsnap` (also valid from `maximized`) returns the window to its pre-snap size. A minimized window is restored first. A window you placed by hand exactly on a slot reads as docked, so `unsnap` may move it instead of leaving it: the step then fails with a state mismatch.
-- Snap Assist takes the foreground after docking; KMM waits for it between steps and tries to hand the foreground back at the end (best effort). If the foreground could not be handed back, the step still succeeds but prints `(not foreground; run focus before further input)`; run `focus` before further input in that case. Keys cannot reach elevated windows; that surfaces as a state mismatch error.
+- Snap Assist takes the foreground after docking; KMM waits for it between steps and tries to hand the foreground back at the end (best effort). If the foreground could not be handed back, the step still succeeds but prints `(not foreground; run focus before further input)`; run `focus` before further input in that case. A batch does not stop there, so add a `focus` action after `snap`/`unsnap` before any `type` or `key`. Keys cannot reach elevated windows; that surfaces as a state mismatch error.
 
 ### Window Focus, Screenshots, and Cleanup
 
@@ -152,6 +152,7 @@ kmm run - [--delay <ms>] [--mode <human|instant>]   # read JSON from stdin (alia
       "actions": [
         { "type": "focus", "value": "1a04f2" },
         { "type": "window", "value": "1a04f2", "op": "snap", "slot": "left" },
+        { "type": "focus", "value": "1a04f2" },
         { "type": "move-click", "value": [123, 456], "button": "left", "delay_ms": 50, "mode": "human" },
         { "type": "type", "value": "Hello, World!", "delay_ms": 50 },
         { "type": "key", "value": "enter" },
@@ -172,7 +173,7 @@ Omitting `"output"` on a `"screenshot"` action saves to KMM's managed screenshot
 
 To use coordinates from a non-default screenshot, set its target and map on the block: `"app": "1a04f2", "map": "800x600:800x600+400,200"`. `map` conflicts with `abs`, and actions in that block cannot override the target. A `crop` in that block is still in default-screenshot pixels. Use a separate block for actions that need another target or no map.
 
-Output: one `OK <path> ...` line per screenshot, then `OK n/n actions`. With `--verbose`, one `step k/n: ...` line per action instead of the screenshot lines. If a step fails, the lines of the steps already completed are printed on `stdout` without the final `OK`, then `ERR: ...` on `stderr`. `--json` prints one object with `completed`, `total`, `elapsed_ms`, and `steps` (`action`, `compact`, `elapsed_ms`); on failure `completed` is lower than `total`.
+Output: one `OK <path> ...` line per screenshot and one `OK window ... (not foreground; ...)` line per window left without the foreground, then `OK n/n actions`. With `--verbose`, one `step k/n: ...` line per action instead of those lines. If a step fails, the lines of the steps already completed are printed on `stdout` without the final `OK`, then `ERR: ...` on `stderr`. `--json` prints one object with `completed`, `total`, `elapsed_ms`, and `steps` (`action`, `compact`, `elapsed_ms`); on failure `completed` is lower than `total`.
 
 Delay precedence between actions: `block.delay_ms` > `file.delay_ms` > CLI `--delay` > default (`50` ms). Inter-action `delay_ms` is preserved in both `human` and `instant` modes.
 In the example above the block is `instant`, so `type` runs with a fixed 50 ms between characters and no typos; the `move-click` overrides it with `human`.

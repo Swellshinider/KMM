@@ -282,6 +282,8 @@ impl ActionSpec {
 }
 
 pub(crate) fn parse_and_validate(raw: &str) -> Result<AutomationFile, String> {
+    // Windows PowerShell 5.1 prepends a BOM to UTF-8 files and, on a UTF-8 console, to pipes.
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let file: AutomationFile =
         serde_json::from_str(raw).map_err(|error| format!("Invalid automation JSON: {error}"))?;
     validate_file(&file)?;
@@ -583,6 +585,12 @@ mod tests {
         assert_eq!(file.automations.len(), 2);
         assert_eq!(file.automations[0].actions.len(), 5);
         assert_eq!(file.automations[1].actions.len(), 5);
+    }
+
+    #[test]
+    fn accepts_a_leading_bom() {
+        let json = "\u{feff}{\"automations\":[{\"actions\":[{\"type\":\"wait\",\"value\":1}]}]}";
+        assert!(parse_and_validate(json).is_ok());
     }
 
     #[test]

@@ -115,7 +115,7 @@ fn wait_command_works_without_os_input_in_compact_and_verbose_modes() {
     assert!(stdout.contains("\"action\":\"wait\""));
 }
 
-#[cfg(windows)] // creating the input backend needs a display on CI Linux/macOS
+#[cfg(windows)] // creating the input backend needs a display on Linux/macOS
 #[test]
 fn failed_run_reports_completed_steps_on_stdout_before_the_error() {
     let root = temp_test_dir("partial-run");

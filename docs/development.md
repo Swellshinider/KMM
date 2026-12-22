@@ -4,7 +4,8 @@
 
 ## Validation Commands
 
-CI runs formatting, Clippy, tests, and a release build on Windows, macOS, and Linux:
+CI runs formatting, Clippy, tests, and a release build on self-hosted Windows and
+Linux runners. macOS is not built or tested in CI:
 
 ```sh
 cargo fmt --all -- --check

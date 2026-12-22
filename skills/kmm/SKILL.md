@@ -50,6 +50,8 @@ Send known steps together and finish with one screenshot. PowerShell:
 
 It prints `OK <path> WxH`, then `OK 6/6 actions`. In Windows PowerShell 5.1, write non-ASCII characters as `\uXXXX`. Other actions and fields: `kmm run --help`.
 
+After a `window` snap or unsnap step, add a `focus` step before more input: Windows may keep the foreground.
+
 Do not batch past a step whose result you need to see.
 
 ## Input
