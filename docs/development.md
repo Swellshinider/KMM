@@ -4,14 +4,33 @@
 
 ## Validation Commands
 
-CI runs formatting, Clippy, tests, and a release build on self-hosted Windows and
-Linux runners. macOS is not built or tested in CI:
+CI runs formatting, Clippy, tests, and a release build on Windows and Linux. It
+uses GitHub-hosted runners only, because a pull request from a fork executes its
+code on the runner. macOS is not built or tested in CI:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 cargo build --release --locked
+```
+
+## Release Build
+
+`.cargo/config.toml` links the C runtime statically, so `kmm.exe` does not need the
+Visual C++ redistributable. A published binary must also not embed local paths.
+`RUSTFLAGS` replaces the config file's flags, so it repeats `crt-static`:
+
+```powershell
+$env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~"; cargo build --release --locked
+```
+
+Attach the third-party notices to the release with the binary. They come from
+[`cargo-about`](https://github.com/EmbarkStudios/cargo-about) (`cargo install
+cargo-about --locked --features cli`), configured by `about.toml` and `about.hbs`:
+
+```powershell
+cargo about generate --locked --fail about.hbs -o target/release/THIRD-PARTY-LICENSES.txt
 ```
 
 ## Testing as a CLI User / Agent
@@ -57,5 +76,5 @@ Report validation evidence separately in three classes:
 ### Not Yet Verified on Real Hardware
 
 - Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
-- Window snapping on multiple monitors, other Windows builds, and elevated windows; `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
+- Window snapping on multiple monitors, other Windows builds, and elevated windows; physical `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.

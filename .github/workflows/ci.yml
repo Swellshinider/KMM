@@ -11,14 +11,13 @@ permissions:
 jobs:
   check:
     name: Rust (${{ matrix.os }})
-    runs-on: [self-hosted, "${{ matrix.os }}", X64]
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # No macOS leg: there is no self-hosted macOS runner.
-        os: [Linux, Windows]
+        # GitHub-hosted only: a public repository must not run pull requests on self-hosted runners.
+        os: [ubuntu-latest, windows-latest]
     steps:
-      # The default `clean: true` also removes ignored files left by earlier runs.
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
