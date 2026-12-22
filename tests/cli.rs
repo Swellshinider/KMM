@@ -36,7 +36,7 @@ fn temp_test_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn help_and_actions_print_compact_output_and_succeed() {
+fn help_prints_compact_output_and_succeed() {
     let help = kmm().arg("--help").output().unwrap();
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
@@ -44,17 +44,8 @@ fn help_and_actions_print_compact_output_and_succeed() {
     assert!(stdout.contains("screenshot"));
     assert!(stdout.contains("clean"));
     assert!(stdout.contains("config"));
-    assert!(stdout.contains("run"));
-
-    let actions = kmm().arg("actions").output().unwrap();
-    assert!(actions.status.success());
-    let stdout = String::from_utf8_lossy(&actions.stdout);
-    assert!(stdout.contains("move-click x,y"));
-    assert!(stdout.contains("scroll-down steps"));
-    assert!(stdout.contains("clean [flags]"));
-    assert!(stdout.contains("config [show|set|reset]"));
-    assert!(stdout.contains("--abs"));
-    assert!(stdout.contains("--mode human|instant"));
+    assert!(stdout.contains("kmm run -"));
+    assert!(stdout.contains("pixels of the target's default screenshot"));
 
     let run_help = kmm().args(["run", "--help"]).output().unwrap();
     assert!(run_help.status.success());
@@ -68,6 +59,7 @@ fn help_and_actions_print_compact_output_and_succeed() {
 fn invalid_cli_arguments_return_exit_code_2() {
     for args in [
         &["--unknown-flag"][..],
+        &["actions"],
         &["type", "x", "--mode", "turbo"],
         &["wait", "10", "--mode", "instant"],
         &["focus", "not-a-hex-id"],
@@ -82,6 +74,15 @@ fn invalid_cli_arguments_return_exit_code_2() {
             "a.png",
             "--no-cleanup",
         ],
+        &[
+            "screenshot",
+            "--monitor",
+            "1",
+            "--full",
+            "--max-size",
+            "800",
+        ],
+        &["click", "1,1", "--map", "800x600"],
         &["clean", "--all", "--keep", "2"],
         &["clean", "--policy", "--older-than", "1h"],
         &["config", "set"],
@@ -112,6 +113,33 @@ fn wait_command_works_without_os_input_in_compact_and_verbose_modes() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"action\":\"wait\""));
+}
+
+#[cfg(windows)] // creating the input backend needs a display on CI Linux/macOS
+#[test]
+fn failed_run_reports_completed_steps_on_stdout_before_the_error() {
+    let root = temp_test_dir("partial-run");
+    let file = root.join("batch.json");
+    // No window has this id, so the second step fails without any desktop input.
+    fs::write(
+        &file,
+        r#"{"delay_ms":0,"automations":[{"actions":[{"type":"wait","value":1},{"type":"focus","value":"deadbeef"}]}]}"#,
+    )
+    .unwrap();
+    for (flag, expected) in [
+        (None, ""),
+        (Some("--verbose"), "step 1/2: wait 1ms"),
+        (Some("--json"), "{\"completed\":1,\"total\":2,"),
+    ] {
+        let out = kmm().arg("run").arg(&file).args(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with(expected), "{flag:?}: {stdout}");
+        assert_eq!(stdout.is_empty(), flag.is_none(), "{flag:?}: {stdout}");
+        assert!(!stdout.contains("OK 1/2"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ERR: step 2/2 (focus):"));
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

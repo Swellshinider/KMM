@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     input::{MAX_CHAR_DELAY_MS, MAX_HOLD_MS, MAX_SCROLL_STEPS, MAX_TYPE_CHARS, parse_key_combo},
+    view::CoordMap,
     window_ops::{SnapSlot, WindowOp},
 };
 
@@ -35,8 +36,8 @@ pub(crate) fn normalize_app_id(raw: &str) -> Result<String, String> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ExecutionMode {
-    #[default]
     Human,
+    #[default]
     Instant,
 }
 
@@ -103,6 +104,7 @@ pub(crate) struct AutomationBlock {
     pub monitor: Option<u32>,
     pub app: Option<String>,
     pub abs: Option<bool>,
+    pub map: Option<CoordMap>,
     pub delay_ms: Option<u64>,
     pub mode: Option<ExecutionMode>,
     pub actions: Vec<ActionSpec>,
@@ -196,6 +198,8 @@ pub(crate) enum ActionSpec {
         monitor: Option<u32>,
         crop: Option<CropSpec>,
         max_size: Option<u32>,
+        #[serde(default)]
+        full: bool,
     },
 }
 
@@ -235,6 +239,44 @@ impl ActionSpec {
             | Self::Key { .. }
             | Self::Wait { .. }
             | Self::Screenshot { .. } => None,
+        }
+    }
+
+    /// Points given in the action's coordinate space.
+    fn points(&self) -> Vec<[i32; 2]> {
+        match self {
+            Self::Move { value, .. } | Self::MoveClick { value, .. } => vec![*value],
+            Self::Click { value, .. } | Self::DoubleClick { value, .. } => {
+                value.iter().copied().collect()
+            }
+            Self::Hold { at, .. } => at.iter().copied().collect(),
+            Self::Drag { from, to, .. } => vec![*from, *to],
+            _ => vec![],
+        }
+    }
+
+    fn overrides_target(&self) -> bool {
+        match self {
+            Self::Move {
+                monitor, app, abs, ..
+            }
+            | Self::Click {
+                monitor, app, abs, ..
+            }
+            | Self::DoubleClick {
+                monitor, app, abs, ..
+            }
+            | Self::MoveClick {
+                monitor, app, abs, ..
+            }
+            | Self::Hold {
+                monitor, app, abs, ..
+            }
+            | Self::Drag {
+                monitor, app, abs, ..
+            } => monitor.is_some() || app.is_some() || *abs == Some(true),
+            Self::Screenshot { monitor, app, .. } => monitor.is_some() || app.is_some(),
+            _ => false,
         }
     }
 }
@@ -324,11 +366,30 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
         let b_ctx = format!("automation[{}]", b_idx + 1);
         validate_target_fields(block.monitor, block.app.as_deref(), block.abs, &b_ctx)?;
         validate_delay(block.delay_ms, &b_ctx)?;
+        if block.map.is_some() && block.abs == Some(true) {
+            return Err(format!("{b_ctx}: 'map' cannot be combined with 'abs'"));
+        }
         if block.actions.is_empty() {
             return Err(format!("{b_ctx}: 'actions' must not be empty"));
         }
         for (a_idx, action) in block.actions.iter().enumerate() {
             let ctx = format!("{b_ctx}.action[{}] ({})", a_idx + 1, action.name());
+            if block.map.is_some() && action.overrides_target() {
+                return Err(format!(
+                    "{ctx}: 'monitor', 'app', or 'abs' cannot be overridden in a block with 'map'"
+                ));
+            }
+            if let Some(map) = block.map
+                && let Some([x, y]) = action
+                    .points()
+                    .into_iter()
+                    .find(|&[x, y]| map.to_target(x, y).is_none())
+            {
+                return Err(format!(
+                    "{ctx}: ({x},{y}) is outside the {}x{} image of 'map'",
+                    map.img.0, map.img.1
+                ));
+            }
             match action {
                 ActionSpec::Focus { value } => {
                     normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
@@ -437,6 +498,7 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
                     monitor,
                     crop,
                     max_size,
+                    full,
                 } => {
                     if let Some(path) = output
                         && path.trim().is_empty()
@@ -463,6 +525,9 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
                         && *limit == 0
                     {
                         return Err(format!("{ctx}: max_size must be > 0"));
+                    }
+                    if *full && max_size.is_some() {
+                        return Err(format!("{ctx}: 'full' cannot be combined with 'max_size'"));
                     }
                 }
             }
@@ -554,6 +619,15 @@ mod tests {
             r#"{ "mode": "turbo", "automations": [{ "actions": [{ "type": "wait", "value": 10 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "type", "value": "hi", "mode": "fast" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "screenshot", "output": "   " }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "screenshot", "full": true, "max_size": 800 }] }] }"#,
+            r#"{ "automations": [{ "map": "800x600", "actions": [{ "type": "click", "value": [1, 1] }] }] }"#,
+            r#"{ "automations": [{ "abs": true, "map": "8x6:8x6+0,0", "actions": [{ "type": "click", "value": [1, 1] }] }] }"#,
+            r#"{ "automations": [{ "map": "8x6:8x6+0,0", "actions": [{ "type": "click", "value": [1, 1], "monitor": 1 }] }] }"#,
+            r#"{ "automations": [{ "map": "8x6:8x6+0,0", "actions": [{ "type": "drag", "from": [1, 1], "to": [2, 2], "app": "1a" }] }] }"#,
+            r#"{ "automations": [{ "map": "8x6:8x6+0,0", "actions": [{ "type": "hold", "value": 5, "at": [1, 1], "abs": true }] }] }"#,
+            r#"{ "automations": [{ "map": "8x6:8x6+0,0", "actions": [{ "type": "screenshot", "app": "1a" }] }] }"#,
+            r#"{ "automations": [{ "map": "8x6:8x6+0,0", "actions": [{ "type": "click", "value": [8, 1] }] }] }"#,
+            r#"{ "automations": [{ "map": "8x6:8x6+0,0", "actions": [{ "type": "drag", "from": [1, 1], "to": [1, 6] }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize", "size": [0, 5] }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "resize", "size": [32768, 5] }] }] }"#,

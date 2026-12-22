@@ -30,6 +30,7 @@ pub(crate) trait PlatformBackend {
         output: &Path,
         crop: Option<CropSpec>,
         max_size: Option<u32>,
+        full: bool,
         cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String>;
     fn screenshot_monitor(
@@ -38,6 +39,7 @@ pub(crate) trait PlatformBackend {
         output: &Path,
         crop: Option<CropSpec>,
         max_size: Option<u32>,
+        full: bool,
         cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String>;
 }
@@ -109,6 +111,7 @@ impl PlatformBackend for WindowsBackend {
         output: &Path,
         crop: Option<CropSpec>,
         max_size: Option<u32>,
+        full: bool,
         cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String> {
         let monitors = crate::desktop::list_monitors()?;
@@ -119,6 +122,7 @@ impl PlatformBackend for WindowsBackend {
             output,
             crop.map(Into::into),
             max_size,
+            full,
             cancel,
         )?;
         Ok(ScreenshotResult {
@@ -126,8 +130,7 @@ impl PlatformBackend for WindowsBackend {
             target: meta.target,
             width: meta.width,
             height: meta.height,
-            scale_x: meta.scale_x,
-            scale_y: meta.scale_y,
+            map: meta.map,
         })
     }
 
@@ -137,6 +140,7 @@ impl PlatformBackend for WindowsBackend {
         output: &Path,
         crop: Option<CropSpec>,
         max_size: Option<u32>,
+        full: bool,
         cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String> {
         let monitors = crate::desktop::list_monitors()?;
@@ -146,6 +150,7 @@ impl PlatformBackend for WindowsBackend {
             output,
             crop.map(Into::into),
             max_size,
+            full,
             cancel,
         )?;
         Ok(ScreenshotResult {
@@ -153,8 +158,7 @@ impl PlatformBackend for WindowsBackend {
             target: meta.target,
             width: meta.width,
             height: meta.height,
-            scale_x: meta.scale_x,
-            scale_y: meta.scale_y,
+            map: meta.map,
         })
     }
 }
@@ -200,6 +204,7 @@ impl PlatformBackend for UnsupportedBackend {
         _output: &Path,
         _crop: Option<CropSpec>,
         _max_size: Option<u32>,
+        _full: bool,
         _cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String> {
         Err("Window screenshots currently require Windows".into())
@@ -211,6 +216,7 @@ impl PlatformBackend for UnsupportedBackend {
         _output: &Path,
         _crop: Option<CropSpec>,
         _max_size: Option<u32>,
+        _full: bool,
         _cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String> {
         Err("Monitor screenshots currently require Windows".into())

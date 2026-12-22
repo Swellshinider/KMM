@@ -17,7 +17,7 @@ cargo build --release --locked
 
 Default automated tests use `FakeMouse` and `FakeBackend` and require no desktop.
 Binary integration tests in `tests/cli.rs` exercise the compiled `kmm` executable
-(`--help`, `actions`, invalid argument exit codes, `wait`, `config`, `clean`, and
+(`--help`, invalid argument exit codes, `wait`, `config`, `clean`, and
 invalid JSON validation via file and stdin `-`).
 
 When changing Windows desktop discovery, focus, screenshots, or input behavior,
@@ -29,10 +29,14 @@ events — never a personal application):
 2. `kmm apps 1` (verify stable hex HWND IDs and monitor-relative positions).
 3. `kmm focus <id>` (verify restoration and foreground activation of the disposable window).
 4. `kmm screenshot <id> -o target/tmp/win.png` and `kmm screenshot --monitor 1 -o target/tmp/mon.png`
-   (verify valid PNGs at 1:1 native pixel resolution).
+   (verify valid PNGs, long edge at most 1280 px, readable small text). Click a control at
+   the pixels read from the image and verify that the window logs the expected physical point
+   (within 2 px). Repeat with `--crop` plus the printed target and `--map`, and on a second
+   monitor if there is one.
 5. `kmm window <id> restore|maximize|minimize|resize 800x600|snap <slot>|unsnap` and `kmm apps` (verify `State` after each step, and that `unsnap` restores the pre-snap size).
 6. `kmm run -` via stdin exercising `focus`, `move-click`, `type`, `key`, `scroll-down`,
-   and `hold` on the disposable window.
+   `hold`, and a final `screenshot` on the disposable window (verify the screenshot line before
+   `OK n/n actions`, and that a failing later step still prints it before `ERR:`).
 
 The capture backend pins `GraphicsCapture.dll` for the `kmm` process lifetime so
 late WinRT runtime callbacks cannot execute unloaded code. See the comment in

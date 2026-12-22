@@ -31,7 +31,7 @@ Verify the installation:
 
 ```sh
 kmm --help
-kmm actions
+kmm --version
 ```
 
 ## Security Model

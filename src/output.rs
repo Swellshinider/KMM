@@ -10,6 +10,7 @@ use crate::{
     screenshots::{
         CleanReport, ConfigSource, DirUsage, EffectiveConfig, format_bytes, format_duration,
     },
+    view::CoordMap,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,38 +31,6 @@ impl OutputMode {
         }
     }
 }
-
-pub(crate) const ACTIONS_TABLE: &str = "\
-Action                  | Description
-move x,y                | Smooth curved move to (x, y)
-click [x,y]             | Click at (x, y) or current cursor
-double-click [x,y]      | Double-click at (x, y) or current cursor
-move-click x,y          | Smooth move to (x, y), optional pause, click
-hold ms [x,y]           | Hold mouse button for ms milliseconds
-drag x1,y1 x2,y2        | Smooth drag from (x1, y1) to (x2, y2)
-scroll-up steps         | Scroll up N wheel steps (1-100)
-scroll-down steps       | Scroll down N wheel steps (1-100)
-type text               | Type text (no control characters)
-key combo               | Press key/shortcut (enter, tab, esc, ctrl+a)
-wait ms                 | Pause for ms milliseconds
-focus app_id            | Restore and focus window by hex id
-window app_id op        | minimize|maximize|restore|resize WxH|snap <slot>|unsnap (slots: left right top-left top-right bottom-left bottom-right)
-screenshot [id] [-o p]  | Save 1:1 PNG of window or --monitor (managed temp dir if -o omitted)
-clean [flags]           | Clean KMM-managed screenshots (--all, --policy, --older-than, --keep, --max-size, --dry-run)
-config [show|set|reset] | View or configure screenshot retention (max-age, max-files, max-size, dir)
-run file.json|-         | Run batch JSON from file or stdin
-
-Targets (default: --monitor 1):
---monitor id            | Coords relative to monitor origin (0,0)
---app id                | Coords relative to window origin (0,0)
---abs                   | Raw virtual-desktop coords (may be negative)
-
-Options:
---mode human|instant    | Execution mode on move/click/hold/drag/type/run (default: human; instant skips curves/typos, keeps delays)
---right / --middle      | Right or middle mouse button
---duration ms           | Curve duration (100-5000ms)
---delay ms              | Delay between actions / chars / move-click
---verbose / --json      | Detailed output or JSON format";
 
 pub(crate) fn sanitize_cell(value: &str) -> String {
     value
@@ -141,9 +110,9 @@ pub(crate) fn format_apps(
         OutputMode::Json => serde_json::to_string(windows).map_err(|e| e.to_string()),
         OutputMode::Compact => {
             let mut out = if filtered_monitor.is_some() {
-                String::from("Id|Name|Position|Size|State")
+                String::from("Id|Name|Position(px)|Size(px)|State")
             } else {
-                String::from("Id|Monitor|Name|Position|Size|State")
+                String::from("Id|Monitor|Name|Position(px)|Size(px)|State")
             };
             for w in windows {
                 let pos = format_app_position(w);
@@ -201,6 +170,21 @@ pub(crate) fn format_apps(
     }
 }
 
+/// `<path> WxH`, plus the target and `--map` flags to copy when the image is not the default
+/// screenshot. `target` is a resolved `app:<id>` or `monitor:<id>` label.
+pub(crate) fn screenshot_line(
+    output: &str,
+    width: u32,
+    height: u32,
+    target: &str,
+    map: Option<CoordMap>,
+) -> String {
+    let map = map.map_or_else(String::new, |m| {
+        format!(" --{} --map {m}", target.replacen(':', " ", 1))
+    });
+    format!("{output} {width}x{height}{map}")
+}
+
 #[cfg(windows)]
 #[derive(Serialize)]
 struct ScreenshotJson<'a> {
@@ -216,31 +200,25 @@ pub(crate) fn format_screenshot(
     pruned_files: Option<usize>,
     mode: OutputMode,
 ) -> Result<String, String> {
+    let line = screenshot_line(
+        &meta.output,
+        meta.width,
+        meta.height,
+        &meta.target,
+        meta.map,
+    );
     match mode {
         OutputMode::Json => {
             serde_json::to_string(&ScreenshotJson { meta, pruned_files }).map_err(|e| e.to_string())
         }
-        OutputMode::Compact => {
-            let scaled = (meta.scale_x - 1.0).abs() > 1e-6 || (meta.scale_y - 1.0).abs() > 1e-6;
-            if scaled {
-                Ok(format!(
-                    "OK {} {}x{} (scale {:.2}x{:.2})",
-                    meta.output, meta.width, meta.height, meta.scale_x, meta.scale_y
-                ))
-            } else {
-                Ok(format!("OK {} {}x{}", meta.output, meta.width, meta.height))
-            }
-        }
+        OutputMode::Compact => Ok(format!("OK {line}")),
         OutputMode::Verbose => {
             let pruned_suffix = match pruned_files {
                 Some(n) if n > 0 => format!(" pruned={n}"),
                 _ => String::new(),
             };
             Ok(format!(
-                "OK {} {}x{} target={} origin={},{} source={}x{} dpi={} scale={:.3}x{:.3}{pruned_suffix}",
-                meta.output,
-                meta.width,
-                meta.height,
+                "OK {line} target={} origin={},{} source={}x{} dpi={} scale={:.3}x{:.3}{pruned_suffix}",
                 meta.target,
                 meta.desktop_x,
                 meta.desktop_y,
@@ -500,34 +478,41 @@ pub(crate) fn format_step(trace: &StepTrace, mode: OutputMode) -> Result<String,
     }
 }
 
+/// Formats a finished or failed batch. A failed one (`completed < total`) gets no `OK` line.
 pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<String, String> {
-    match mode {
-        OutputMode::Json => serde_json::to_string(summary).map_err(|e| e.to_string()),
-        OutputMode::Compact => Ok(format!(
-            "OK {}/{} actions",
-            summary.completed, summary.total
-        )),
-        OutputMode::Verbose => {
-            let mut out = String::new();
-            for (idx, step) in summary.steps.iter().enumerate() {
-                if idx > 0 {
-                    out.push('\n');
-                }
-                out.push_str(&format!(
-                    "step {}/{}: {} ({}ms)",
-                    idx + 1,
-                    summary.total,
-                    step.verbose,
-                    step.elapsed_ms
-                ));
-            }
-            out.push_str(&format!(
-                "\nOK {}/{} actions ({}ms)",
-                summary.completed, summary.total, summary.elapsed_ms
-            ));
-            Ok(out)
-        }
+    let (completed, total) = (summary.completed, summary.total);
+    let (mut lines, ok_line): (Vec<String>, String) = match mode {
+        OutputMode::Json => return serde_json::to_string(summary).map_err(|e| e.to_string()),
+        OutputMode::Compact => (
+            summary
+                .steps
+                .iter()
+                .filter(|step| step.action == "screenshot")
+                .map(|step| step.compact.clone())
+                .collect(),
+            format!("OK {completed}/{total} actions"),
+        ),
+        OutputMode::Verbose => (
+            summary
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(idx, step)| {
+                    format!(
+                        "step {}/{total}: {} ({}ms)",
+                        idx + 1,
+                        step.verbose,
+                        step.elapsed_ms
+                    )
+                })
+                .collect(),
+            format!("OK {completed}/{total} actions ({}ms)", summary.elapsed_ms),
+        ),
+    };
+    if completed == total {
+        lines.push(ok_line);
     }
+    Ok(lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -537,6 +522,48 @@ mod tests {
     #[test]
     fn sanitizes_table_cells() {
         assert_eq!(sanitize_cell("A | B\nC\tD"), "A / B C D");
+    }
+
+    #[test]
+    fn run_output_keeps_screenshot_lines_and_marks_only_full_runs_ok() {
+        let step = |action: &str, compact: &str| StepTrace {
+            action: action.into(),
+            compact: compact.into(),
+            verbose: format!("{action} details"),
+            elapsed_ms: 1,
+        };
+        let mut summary = RunSummary {
+            completed: 3,
+            total: 3,
+            elapsed_ms: 9,
+            steps: vec![
+                step("screenshot", "OK a.png 10x10"),
+                step("click", "OK clicked 1,2"),
+                step("screenshot", "OK b.png 20x20"),
+            ],
+        };
+        assert_eq!(
+            format_run(&summary, OutputMode::Compact).unwrap(),
+            "OK a.png 10x10\nOK b.png 20x20\nOK 3/3 actions"
+        );
+        assert_eq!(
+            format_run(&summary, OutputMode::Verbose).unwrap(),
+            "step 1/3: screenshot details (1ms)\nstep 2/3: click details (1ms)\n\
+             step 3/3: screenshot details (1ms)\nOK 3/3 actions (9ms)"
+        );
+        let json = format_run(&summary, OutputMode::Json).unwrap();
+        assert!(json.contains("OK a.png 10x10") && !json.contains("verbose"));
+
+        summary.total = 4;
+        assert_eq!(
+            format_run(&summary, OutputMode::Compact).unwrap(),
+            "OK a.png 10x10\nOK b.png 20x20"
+        );
+        assert!(
+            format_run(&summary, OutputMode::Verbose)
+                .unwrap()
+                .ends_with("step 3/4: screenshot details (1ms)")
+        );
     }
 
     #[test]
@@ -584,6 +611,7 @@ mod tests {
             on_primary: true,
         }];
         let compact = format_apps(&windows, Some(1), OutputMode::Compact).unwrap();
+        assert!(compact.starts_with("Id|Name|Position(px)|Size(px)|State\n"));
         assert!(compact.contains("309e4|Scratch|minimized|199x34|minimized"));
         assert!(!compact.contains("-32000"));
     }
@@ -643,7 +671,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn formats_screenshot_pruned_field_appropriately() {
-        let meta = CaptureMetadata {
+        let mut meta = CaptureMetadata {
             target: "monitor:1".into(),
             output: "out.png".into(),
             captured_at_unix_ms: 1,
@@ -662,6 +690,7 @@ mod tests {
             dpi: 96,
             scale_x: 1.0,
             scale_y: 1.0,
+            map: None,
         };
         assert!(
             !format_screenshot(&meta, None, OutputMode::Json)
@@ -683,5 +712,24 @@ mod tests {
                 .unwrap()
                 .contains("\"pruned_files\":3")
         );
+        assert_eq!(
+            format_screenshot(&meta, None, OutputMode::Compact).unwrap(),
+            "OK out.png 100x100"
+        );
+        meta.map = Some("100x100:100x100+40,20".parse().unwrap());
+        for (mode, expected) in [
+            (
+                OutputMode::Compact,
+                "OK out.png 100x100 --monitor 1 --map 100x100:100x100+40,20",
+            ),
+            (
+                OutputMode::Verbose,
+                " --monitor 1 --map 100x100:100x100+40,20 target=",
+            ),
+            (OutputMode::Json, "\"map\":\"100x100:100x100+40,20\""),
+        ] {
+            let text = format_screenshot(&meta, None, mode).unwrap();
+            assert!(text.contains(expected), "{text}");
+        }
     }
 }
