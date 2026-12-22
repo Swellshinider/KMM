@@ -188,7 +188,8 @@ cat automation.json | kmm run -
 }
 ```
 
-`run` prints one line per screenshot and the listing of each `ui` action, then `OK n/n actions`, so acting and checking
+`run` prints one line per screenshot (and per window left without the foreground)
+and the listing of each `ui` action, then `OK n/n actions`, so acting and checking
 the result fit in one call. All JSON is validated upfront before any OS input is dispatched. Execution is
 fail-fast (no automatic retry of uncertain actions), and pressing `Ctrl+C` or
 `Ctrl+Alt+F9` (Windows) cancels immediately and releases any held buttons or

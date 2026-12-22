@@ -18,7 +18,7 @@ without running a centralized server.
 - **Screenshot Cleanup & Config (cross-platform)**: `kmm clean` (`--all`, `--policy`, `--older-than`, `--keep`, `--max-size`, `--dry-run`) and `kmm config` (`show`, `set`, `reset` for age/count/size limits and managed directory, plus env overrides).
 - **Actions**: `move`, `click`, `double-click`, `move-click`, `hold`, `drag`, `scroll-up`, `scroll-down`, `type`, `key`, `wait`.
 - **Execution modes**: `--mode instant` (default: direct mouse jumps and typing without typos or jitter, while still honoring explicit delays such as `type --delay` and inter-action delays in `run`) and `--mode human` (opt-in: curved mouse paths and natural variable-cadence typing with 5% QWERTY-neighbor typo + Backspace correction), overridable per file, block, or action in JSON.
-- **Batch execution**: `kmm run <file.json | ->` (alias `execute`) with upfront schema validation, configurable inter-action delays, screenshot lines and `ui` listings in the compact output, and fail-fast reporting that keeps the output of completed steps.
+- **Batch execution**: `kmm run <file.json | ->` (alias `execute`) with upfront schema validation, configurable inter-action delays, screenshot lines, `ui` listings, and lost-foreground warnings in the compact output, and fail-fast reporting that keeps the output of completed steps.
 - **Output modes**: compact `|`-delimited / short `OK` output by default, `--verbose` for debugging, `--json` for structured consumption.
 - **Agent skill**: [skills/kmm/SKILL.md](../../skills/kmm/SKILL.md), the minimum an agent needs to use `kmm`.
 

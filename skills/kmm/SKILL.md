@@ -26,8 +26,8 @@ kmm focus 1a04f2              # ui also lists covered windows
 kmm click 612,344 --app 1a04f2
 ```
 
-- `At` is ready to click. Without `--find` it lists every button, field, link, and menu (up to 100 rows); `--all` adds plain text.
-- Only the header, or nothing useful? Take a screenshot: games and canvas apps expose nothing, and browsers may list little on the first call.
+- `At` is ready to click. Without `--find` it lists the enabled, visible buttons, fields, links, and menu items (up to 100 rows); `--all` adds plain text.
+- Only the header, or nothing useful? Take a screenshot: games and canvas apps expose nothing, open menus and dropdowns may be missing, and browsers may list little on the first call.
 - It shows names, not field contents or layout; use a screenshot for those.
 
 ## Coordinates
@@ -61,6 +61,8 @@ Send known steps together and finish with one `{"type":"ui","value":"1a04f2","fi
 ```
 
 It prints `OK <path> WxH`, then `OK 6/6 actions`. In Windows PowerShell 5.1, write non-ASCII characters as `\uXXXX`. Other actions and fields: `kmm run --help`.
+
+After a `window` snap or unsnap step, add a `focus` step before more input: Windows may keep the foreground.
 
 Do not batch past a step whose result you need to see.
 

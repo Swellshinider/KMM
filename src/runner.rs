@@ -30,6 +30,9 @@ const FOCUS_ATTEMPTS: u32 = 5;
 /// own it after this pause before a key is sent.
 const FOCUS_STABLE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 150 });
 
+/// Suffix of a `window` step whose target could not get the foreground back.
+pub(crate) const NOT_FOREGROUND: &str = " (not foreground; run focus before further input)";
+
 const MAP_WITH_ABS: &str = "A map cannot be used with raw (abs) coordinates";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,11 +377,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             } => {
                 let id = normalize_app_id(value)?;
                 let (state, foreground) = self.window_action(&id, *op, *size, *slot, cancel)?;
-                let note = if foreground {
-                    ""
-                } else {
-                    " (not foreground; run focus before further input)"
-                };
+                let note = if foreground { "" } else { NOT_FOREGROUND };
                 Ok((
                     format!("OK window {id} {state}{note}"),
                     format!("window app:{id} {} -> {state}{note}", op.as_str()),

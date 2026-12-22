@@ -6,7 +6,7 @@ use crate::{
     desktop::{MonitorList, WindowInfo},
 };
 use crate::{
-    runner::{RunSummary, StepTrace},
+    runner::{NOT_FOREGROUND, RunSummary, StepTrace},
     screenshots::{
         CleanReport, ConfigSource, DirUsage, EffectiveConfig, format_bytes, format_duration,
     },
@@ -33,10 +33,17 @@ impl OutputMode {
     }
 }
 
+/// Keeps untrusted text on one row and in one column: no separators, control characters, Unicode
+/// line breaks, or bidirectional overrides.
 pub(crate) fn sanitize_cell(value: &str) -> String {
     value
         .replace('|', "/")
-        .replace(|c: char| c.is_control(), " ")
+        .replace(
+            |c: char| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            },
+            " ",
+        )
         .trim()
         .to_string()
 }
@@ -494,7 +501,9 @@ pub(crate) fn format_step(trace: &StepTrace, mode: OutputMode) -> Result<String,
     }
 }
 
-/// Formats a finished or failed batch. A failed one (`completed < total`) gets no `OK` line.
+/// Formats a finished or failed batch. Compact mode keeps only the steps an agent must read:
+/// screenshots, `ui` listings, and windows left without the foreground. A failed one
+/// (`completed < total`) gets no `OK` line.
 pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<String, String> {
     let (completed, total) = (summary.completed, summary.total);
     let (mut lines, ok_line): (Vec<String>, String) = match mode {
@@ -503,7 +512,10 @@ pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<Strin
             summary
                 .steps
                 .iter()
-                .filter(|step| matches!(step.action.as_str(), "screenshot" | "ui"))
+                .filter(|step| {
+                    matches!(step.action.as_str(), "screenshot" | "ui")
+                        || step.compact.ends_with(NOT_FOREGROUND)
+                })
                 .map(|step| step.compact.clone())
                 .collect(),
             format!("OK {completed}/{total} actions"),
@@ -538,10 +550,11 @@ mod tests {
     #[test]
     fn sanitizes_table_cells() {
         assert_eq!(sanitize_cell("A | B\nC\tD\u{1b}E"), "A / B C D E");
+        assert_eq!(sanitize_cell("A\u{2028}B\u{202e}C\u{2066}D"), "A B C D");
     }
 
     #[test]
-    fn run_output_keeps_screenshot_lines_and_marks_only_full_runs_ok() {
+    fn run_output_keeps_screenshots_and_warnings_and_marks_only_full_runs_ok() {
         let step = |action: &str, compact: &str| StepTrace {
             action: action.into(),
             compact: compact.into(),
@@ -579,6 +592,22 @@ mod tests {
             format_run(&summary, OutputMode::Verbose)
                 .unwrap()
                 .ends_with("step 3/4: screenshot details (1ms)")
+        );
+
+        let warning = format!("OK window 1a left{NOT_FOREGROUND}");
+        summary.steps[0] = step("window", "OK window 1a left");
+        summary.steps[1] = step("window", &warning);
+        assert_eq!(
+            format_run(&summary, OutputMode::Compact).unwrap(),
+            format!("{warning}\nOK b.png 20x20")
+        );
+
+        let table = "Role|Name|At\nbutton|Save|1,2";
+        summary.steps.push(step("ui", table));
+        summary.steps.push(step("click", "OK clicked 1,2"));
+        assert_eq!(
+            format_run(&summary, OutputMode::Compact).unwrap(),
+            format!("{warning}\nOK b.png 20x20\n{table}")
         );
     }
 
