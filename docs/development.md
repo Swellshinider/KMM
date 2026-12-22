@@ -4,14 +4,33 @@
 
 ## Validation Commands
 
-CI runs formatting, Clippy, tests, and a release build on self-hosted Windows and
-Linux runners. macOS is not built or tested in CI:
+CI runs formatting, Clippy, tests, and a release build on GitHub-hosted Windows and
+Linux runners. Do not attach self-hosted runners to this public repository: a pull
+request from a fork could run code on them. macOS is not built or tested in CI:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 cargo build --release --locked
+```
+
+## Release Build
+
+`.cargo/config.toml` links the C runtime statically, so `kmm.exe` does not need the
+Visual C++ redistributable. A published binary must also not embed local paths.
+`RUSTFLAGS` replaces the config file's flags, so it repeats `crt-static`:
+
+```powershell
+$env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~"; cargo build --release --locked
+```
+
+Attach the third-party notices to the release with the binary. They come from
+[`cargo-about`](https://github.com/EmbarkStudios/cargo-about) (`cargo install
+cargo-about --locked --features cli`), configured by `about.toml` and `about.hbs`:
+
+```powershell
+cargo about generate --locked --fail about.hbs -o target/release/THIRD-PARTY-LICENSES.txt
 ```
 
 ## Testing as a CLI User / Agent
@@ -56,6 +75,6 @@ Report validation evidence separately in three classes:
 
 ### Not Yet Verified on Real Hardware
 
-- Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
-- Window snapping on multiple monitors, other Windows builds, and elevated windows; `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
+- Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load (checked by hand only during a `hold`).
+- Window snapping on multiple monitors, other Windows builds, and elevated windows. `Ctrl+C`/`Ctrl+Alt+F9` during `snap` is verified only by scripted desktop trial (injected events, one monitor).
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.

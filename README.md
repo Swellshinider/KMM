@@ -13,15 +13,21 @@ Smooth movement (`--mode human`) is not a guarantee of human origin or undetecta
 
 ### Requirements
 
-- Rust stable and the platform prerequisites in [Setup](docs/setup.md).
-- Windows 10 version 1903+ with the MSVC toolchain and Microsoft C++ Build Tools
-  for the primary supported target (monitors, apps, focus, WGC screenshots, and
+- To build from source only: Rust stable and the platform prerequisites in
+  [Setup](docs/setup.md), including the MSVC toolchain and Microsoft C++ Build
+  Tools on Windows.
+- Windows 10 version 1903+ for the primary supported target (monitors, apps, focus, WGC screenshots, and
   multi-monitor virtual-desktop input). macOS and Linux/X11 remain experimental
   for basic mouse/keyboard actions; Wayland is excluded.
 
 ### Installation
 
-Build or install from source from the repository root:
+On Windows x64, download `kmm.exe` from
+[Releases](https://github.com/Swellshinider/KMM/releases) and put it on your
+`PATH`. It needs no Rust toolchain or Visual C++ redistributable. The binary is
+unsigned, so SmartScreen may warn about it.
+
+Or build from source from the repository root:
 
 ```sh
 cargo build --release --locked
@@ -36,7 +42,7 @@ cargo install --path . --locked
 ### Uninstallation
 
 Remove the installed binary (`cargo uninstall kernel-mouse-move`) or delete the
-built `target/release/kmm` executable. There is no background service or startup
+downloaded or built `kmm` executable. There is no background service or startup
 task. Optionally run `kmm clean` and `kmm config reset` (or remove the optional
 config file at `%LOCALAPPDATA%\kmm\config.json` / `~/.config/kmm/config.json`) to
 remove cached managed screenshots and saved retention settings.
@@ -216,4 +222,4 @@ no-retry reporting on uncertain actions. Follow [Contributing](docs/contributing
 
 ## LICENSE
 
-Licensing is undecided; this repository does not currently include a license file.
+Licensed under the [Apache License 2.0](LICENSE).
