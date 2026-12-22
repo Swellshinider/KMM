@@ -34,8 +34,11 @@ events — never a personal application):
    the pixels read from the image and verify that the window logs the expected physical point
    (within 2 px). Repeat with `--crop` plus the printed target and `--map`, and on a second
    monitor if there is one.
-5. `kmm window <id> restore|maximize|minimize|resize 800x600|snap <slot>|unsnap` and `kmm apps` (verify `State` after each step, and that `unsnap` restores the pre-snap size).
-6. `kmm run -` via stdin exercising `focus`, `move-click`, `type`, `key`, `scroll-down`,
+5. `kmm ui <id>` and `kmm ui <id> --find <text>` (verify that clicking each `At` triggers the right
+   control, on a window wider than 1280 px and on a scaled monitor too, and that password contents
+   never appear). Run it only on the disposable window: it reads the text of the application.
+6. `kmm window <id> restore|maximize|minimize|resize 800x600|snap <slot>|unsnap` and `kmm apps` (verify `State` after each step, and that `unsnap` restores the pre-snap size).
+7. `kmm run -` via stdin exercising `focus`, `move-click`, `type`, `key`, `scroll-down`,
    `hold`, and a final `screenshot` on the disposable window (verify the screenshot line before
    `OK n/n actions`, and that a failing later step still prints it before `ERR:`).
 

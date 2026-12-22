@@ -83,6 +83,20 @@ kmm window 1a04f2 unsnap          # back to the pre-snap size
 docked slot). Snapping uses the real Windows `Win`+arrow shortcuts with
 per-step verification.
 
+### Read a window as text
+
+```sh
+kmm ui 1a04f2 --find save
+# Role|Name|At
+# button|Save|612,344
+kmm focus 1a04f2
+kmm click 612,344 --app 1a04f2
+```
+
+`ui` lists a window's controls (buttons, fields, links, menus) with the point to
+click, for far fewer tokens than a screenshot. `--all` adds plain text. Games and
+canvas apps expose little or nothing; use a screenshot there.
+
 ### Focus and capture screenshots
 
 ```sh
@@ -174,7 +188,8 @@ cat automation.json | kmm run -
 }
 ```
 
-`run` prints one line per screenshot (and per window left without the foreground), then `OK n/n actions`, so acting and checking
+`run` prints one line per screenshot (and per window left without the foreground)
+and the listing of each `ui` action, then `OK n/n actions`, so acting and checking
 the result fit in one call. All JSON is validated upfront before any OS input is dispatched. Execution is
 fail-fast (no automatic retry of uncertain actions), and pressing `Ctrl+C` or
 `Ctrl+Alt+F9` (Windows) cancels immediately and releases any held buttons or

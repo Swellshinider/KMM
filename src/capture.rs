@@ -91,13 +91,13 @@ pub(crate) struct CapturedImage {
     pub png_bytes: Vec<u8>,
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 
 impl Apartment {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         // SAFETY: initialize this thread's COM apartment; Drop balances this call.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
-            .map_err(|_| "Cannot initialize the capture apartment")?;
+            .map_err(|_| "Cannot initialize the COM apartment")?;
         Ok(Self)
     }
 }

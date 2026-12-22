@@ -45,6 +45,7 @@ fn help_prints_compact_output_and_succeed() {
     assert!(stdout.contains("clean"));
     assert!(stdout.contains("config"));
     assert!(stdout.contains("kmm run -"));
+    assert!(stdout.contains("kmm ui <app_id> --find"));
     assert!(stdout.contains("pixels of the target's default screenshot"));
 
     let run_help = kmm().args(["run", "--help"]).output().unwrap();

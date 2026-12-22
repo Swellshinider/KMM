@@ -5,6 +5,7 @@ use crate::{
     motion::Rect,
     schema::{CropSpec, parse_and_validate},
     test_support::{Event, FakeMouse},
+    ui::UiElement,
 };
 
 struct FakeBackend {
@@ -20,6 +21,8 @@ struct FakeBackend {
     focus_budget: std::sync::Mutex<Option<usize>>,
     /// Number of upcoming `is_foreground` answers that are `false`.
     foreground_misses: std::sync::Mutex<u32>,
+    /// When set, the window is one pixel further right each time it is resolved.
+    drift: std::sync::Mutex<Option<i32>>,
 }
 
 impl FakeBackend {
@@ -65,6 +68,7 @@ impl FakeBackend {
             focus_denials: std::sync::Mutex::new(0),
             focus_budget: std::sync::Mutex::new(None),
             foreground_misses: std::sync::Mutex::new(0),
+            drift: std::sync::Mutex::new(None),
         }
     }
 
@@ -82,10 +86,16 @@ impl PlatformBackend for FakeBackend {
     }
 
     fn resolve_app(&self, id: &str) -> Result<ResolvedRect, String> {
-        self.apps
+        let mut rect = self
+            .apps
             .get(id)
             .cloned()
-            .ok_or_else(|| format!("Window {id} not found"))
+            .ok_or_else(|| format!("Window {id} not found"))?;
+        if let Some(offset) = self.drift.lock().unwrap().as_mut() {
+            *offset += 1;
+            rect.x += *offset;
+        }
+        Ok(rect)
     }
 
     fn focus_app(&self, id: &str, _cancel: &CancelFlag) -> Result<String, String> {
@@ -148,6 +158,22 @@ impl PlatformBackend for FakeBackend {
         };
         self.script(&[result]);
         Ok(result)
+    }
+
+    fn ui_elements(&self, id: &str, _cancel: &CancelFlag) -> Result<Vec<UiElement>, String> {
+        let rect = self.resolve_app(id)?;
+        Ok(vec![UiElement {
+            control_type: 50000,
+            name: "Save".into(),
+            bounds: Rect {
+                x: rect.x + 100,
+                y: rect.y + 40,
+                width: 60,
+                height: 20,
+            },
+            enabled: true,
+            offscreen: false,
+        }])
     }
 
     fn screenshot_app(
@@ -622,6 +648,34 @@ fn failed_batch_keeps_completed_steps_and_defaults_to_instant() {
     assert_eq!((partial.completed, partial.total), (2, 4));
     assert!(partial.steps[0].verbose.contains("mode=instant"));
     assert_eq!(partial.steps[1].compact, "OK shot.png 2560x1440");
+}
+
+#[test]
+fn ui_action_output_survives_a_later_failure_and_is_clickable() {
+    use crate::output::{OutputMode, format_run};
+    let (mut runner, state) = setup();
+    let json = r#"{ "automations": [{ "app": "1a04f2", "actions": [
+        { "type": "ui", "value": "0x1A04F2", "find": "save" },
+        { "type": "click", "value": [130, 50] },
+        { "type": "focus", "value": "dead" }
+    ] }] }"#;
+    let err = run_json(&mut runner, &Target::DefaultPrimary, json).unwrap_err();
+    let partial = err.partial.unwrap();
+    assert_eq!(
+        format_run(&partial, OutputMode::Compact).unwrap(),
+        "Role|Name|At\nbutton|Save|130,50"
+    );
+    let verbose = format_run(&partial, OutputMode::Verbose).unwrap();
+    assert!(verbose.contains("ui app:1a04f2\nRole|Name|At\nbutton|Save|130,50\n1 listed"));
+    assert_eq!(state.lock().unwrap().position, (-980 + 130, 200 + 50));
+
+    let missing = r#"{ "automations": [{ "actions": [{ "type": "ui", "value": "dead" }] }] }"#;
+    let err = run_json(&mut runner, &Target::DefaultPrimary, missing).unwrap_err();
+    assert!(err.message.contains("Window dead not found"));
+
+    *runner.backend.drift.lock().unwrap() = Some(0);
+    let err = run_json(&mut runner, &Target::DefaultPrimary, json).unwrap_err();
+    assert!(err.message.contains("moved or resized"), "{}", err.message);
 }
 
 #[test]

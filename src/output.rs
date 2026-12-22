@@ -10,6 +10,7 @@ use crate::{
     screenshots::{
         CleanReport, ConfigSource, DirUsage, EffectiveConfig, format_bytes, format_duration,
     },
+    ui::UiListing,
     view::CoordMap,
 };
 
@@ -32,10 +33,17 @@ impl OutputMode {
     }
 }
 
+/// Keeps untrusted text on one row and in one column: no separators, control characters, Unicode
+/// line breaks, or bidirectional overrides.
 pub(crate) fn sanitize_cell(value: &str) -> String {
     value
         .replace('|', "/")
-        .replace(['\r', '\n', '\t'], " ")
+        .replace(
+            |c: char| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            },
+            " ",
+        )
         .trim()
         .to_string()
 }
@@ -230,6 +238,21 @@ pub(crate) fn format_screenshot(
             ))
         }
     }
+}
+
+/// `Role|Name|At` rows; `At` is ready to pass to a click on the same window.
+pub(crate) fn ui_table(listing: &UiListing) -> String {
+    let mut out = String::from("Role|Name|At");
+    for item in &listing.items {
+        out.push_str(&format!(
+            "\n{}|{}|{},{}",
+            item.role, item.name, item.x, item.y
+        ));
+    }
+    if listing.more > 0 {
+        out.push_str(&format!("\n... {} more, use --find", listing.more));
+    }
+    out
 }
 
 pub(crate) fn format_clean(report: &CleanReport, mode: OutputMode) -> Result<String, String> {
@@ -479,7 +502,8 @@ pub(crate) fn format_step(trace: &StepTrace, mode: OutputMode) -> Result<String,
 }
 
 /// Formats a finished or failed batch. Compact mode keeps only the steps an agent must read:
-/// screenshots and windows left without the foreground. A failed one (`completed < total`) gets no `OK` line.
+/// screenshots, `ui` listings, and windows left without the foreground. A failed one
+/// (`completed < total`) gets no `OK` line.
 pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<String, String> {
     let (completed, total) = (summary.completed, summary.total);
     let (mut lines, ok_line): (Vec<String>, String) = match mode {
@@ -489,7 +513,8 @@ pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<Strin
                 .steps
                 .iter()
                 .filter(|step| {
-                    step.action == "screenshot" || step.compact.ends_with(NOT_FOREGROUND)
+                    matches!(step.action.as_str(), "screenshot" | "ui")
+                        || step.compact.ends_with(NOT_FOREGROUND)
                 })
                 .map(|step| step.compact.clone())
                 .collect(),
@@ -524,7 +549,8 @@ mod tests {
 
     #[test]
     fn sanitizes_table_cells() {
-        assert_eq!(sanitize_cell("A | B\nC\tD"), "A / B C D");
+        assert_eq!(sanitize_cell("A | B\nC\tD\u{1b}E"), "A / B C D E");
+        assert_eq!(sanitize_cell("A\u{2028}B\u{202e}C\u{2066}D"), "A B C D");
     }
 
     #[test]
@@ -575,6 +601,30 @@ mod tests {
             format_run(&summary, OutputMode::Compact).unwrap(),
             format!("{warning}\nOK b.png 20x20")
         );
+
+        let table = "Role|Name|At\nbutton|Save|1,2";
+        summary.steps.push(step("ui", table));
+        summary.steps.push(step("click", "OK clicked 1,2"));
+        assert_eq!(
+            format_run(&summary, OutputMode::Compact).unwrap(),
+            format!("{warning}\nOK b.png 20x20\n{table}")
+        );
+    }
+
+    #[test]
+    fn ui_table_lists_rows_and_reports_hidden_ones() {
+        let mut listing = UiListing {
+            items: vec![crate::ui::UiItem {
+                role: "button",
+                name: "Save".into(),
+                x: 612,
+                y: 344,
+            }],
+            more: 0,
+        };
+        assert_eq!(ui_table(&listing), "Role|Name|At\nbutton|Save|612,344");
+        listing.more = 12;
+        assert!(ui_table(&listing).ends_with("612,344\n... 12 more, use --find"));
     }
 
     #[test]

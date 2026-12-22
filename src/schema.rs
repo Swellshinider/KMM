@@ -201,6 +201,12 @@ pub(crate) enum ActionSpec {
         #[serde(default)]
         full: bool,
     },
+    Ui {
+        value: String,
+        find: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 impl ActionSpec {
@@ -220,6 +226,7 @@ impl ActionSpec {
             Self::Key { .. } => "key",
             Self::Wait { .. } => "wait",
             Self::Screenshot { .. } => "screenshot",
+            Self::Ui { .. } => "ui",
         }
     }
 
@@ -238,7 +245,8 @@ impl ActionSpec {
             | Self::ScrollDown { .. }
             | Self::Key { .. }
             | Self::Wait { .. }
-            | Self::Screenshot { .. } => None,
+            | Self::Screenshot { .. }
+            | Self::Ui { .. } => None,
         }
     }
 
@@ -393,7 +401,7 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
                 ));
             }
             match action {
-                ActionSpec::Focus { value } => {
+                ActionSpec::Focus { value } | ActionSpec::Ui { value, .. } => {
                     normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
                 }
                 ActionSpec::Window {
@@ -618,6 +626,7 @@ mod tests {
             r#"{ "automations": [{ "actions": [] }] }"#,
             r#"{ "automations": [{ "monitor": 1, "app": "1a04f2", "actions": [{ "type": "wait", "value": 10 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "focus", "value": "not-hex" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "ui", "value": "not-hex" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "scroll-down", "value": 0 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "scroll-down", "value": 101 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "type", "value": "line1\nline2" }] }] }"#,
