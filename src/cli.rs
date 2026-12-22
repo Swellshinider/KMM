@@ -244,6 +244,21 @@ pub(crate) enum Command {
         no_cleanup: bool,
     },
 
+    /// List a window's controls as text, with the coordinates to click (cheaper than a screenshot)
+    Ui {
+        /// Window hex ID (from 'kmm apps')
+        #[arg(value_parser = normalize_app_id)]
+        app_id: String,
+
+        /// Only controls whose name contains this text (ignores case)
+        #[arg(long)]
+        find: Option<String>,
+
+        /// Also list plain text
+        #[arg(long)]
+        all: bool,
+    },
+
     /// Clean KMM-managed screenshots (default: remove all managed screenshots)
     Clean {
         /// Remove all KMM-managed screenshots (default when no filter flags are given)
@@ -578,6 +593,7 @@ impl Command {
 
 const ROOT_HELP: &str = "\
 Coordinates are pixels of the target's default screenshot; if a screenshot line ends with --app/--monitor and --map, pass those flags with them.
+To find a control, try 'kmm ui <app_id> --find <text>' first: it prints Role|Name|At, and At works in 'kmm click <At> --app <app_id>'. If nothing useful is listed, take a screenshot.
 Batch multi-step work in one call with 'kmm run -' (JSON on stdin; see 'kmm run --help').";
 
 const RUN_JSON_HELP: &str = "\
@@ -592,6 +608,7 @@ JSON schema example:
     {\"type\":\"scroll-down\",\"value\":3},
     {\"type\":\"hold\",\"value\":500,\"button\":\"right\"},
     {\"type\":\"drag\",\"from\":[10,20],\"to\":[300,400]},
+    {\"type\":\"ui\",\"value\":\"1a04f2\",\"find\":\"Save\"},
     {\"type\":\"screenshot\",\"output\":\"out.png\"}
   ]}]}
 
@@ -600,7 +617,7 @@ Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
 Coordinates: pixels of the target's default screenshot; for a cropped or resized one, set its printed target and map on the block: \"app\":\"1a04f2\",\"map\":\"800x600:800x600+400,200\"
 Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune; options \"crop\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300}, \"max_size\":800, \"full\":true
 Window ops: minimize, maximize, restore, resize (\"size\":[w,h]), snap (\"slot\":left|right|top-left|top-right|bottom-left|bottom-right), unsnap
-Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
+Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot, ui (lists controls; optional \"find\", \"all\":true)";
 
 #[cfg(test)]
 mod tests {
@@ -694,6 +711,11 @@ mod tests {
                 no_cleanup: true,
                 ..
             }
+        ));
+        assert!(matches!(
+            parse(&["ui", "0x1A04F2", "--find", "Save", "--all"]).unwrap().command,
+            Command::Ui { ref app_id, find: Some(ref text), all: true }
+                if app_id == "1a04f2" && text == "Save"
         ));
         assert!(matches!(
             parse(&["clean"]).unwrap().command,
@@ -828,6 +850,8 @@ mod tests {
         for bad in [
             &["apps", "0"][..],
             &["focus", "not-hex"],
+            &["ui"],
+            &["ui", "not-hex"],
             &["click", "10,20", "--monitor", "1", "--app", "1a04f2"],
             &["click", "10,20", "--monitor", "1", "--abs"],
             &["click", "--right", "--middle"],

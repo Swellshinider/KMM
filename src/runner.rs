@@ -7,13 +7,14 @@ use crate::{
     backend::PlatformBackend,
     cancel::{CancelFlag, sleep_cancellable},
     input::{Desktop, InputEngine, parse_key_combo},
-    output::screenshot_line,
+    output::{screenshot_line, ui_table},
     schema::{
         ActionSpec, AutomationFile, ExecutionMode, MAX_DELAY_MS, MAX_WAIT_MS, MouseButton,
         normalize_app_id,
     },
     screenshots::{app_slug, monitor_slug, prepare_output, prune_after_capture},
     typing::DEFAULT_HUMAN_CHAR_DELAY_MS,
+    ui,
     view::CoordMap,
     window_ops::{FOCUS_DENIED, SnapSlot, WindowOp, WindowState, snap_path},
 };
@@ -694,6 +695,13 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                     format!("OK {line}"),
                     format!("screenshot {line} ({}){pruned_suffix}", result.target),
                 ))
+            }
+            ActionSpec::Ui { value, find, all } => {
+                let id = normalize_app_id(value)?;
+                let listing = ui::read(&self.backend, &id, find.as_deref(), *all, cancel)?;
+                let table = ui_table(&listing);
+                let verbose = format!("ui app:{id}\n{table}\n{} listed", listing.items.len());
+                Ok((table, verbose))
             }
         }
     }

@@ -7,6 +7,7 @@ use crate::{
     cancel::CancelFlag,
     runner::{ResolvedRect, ScreenshotResult},
     schema::CropSpec,
+    ui::UiElement,
     window_ops::{WindowOp, WindowState},
 };
 
@@ -24,6 +25,8 @@ pub(crate) trait PlatformBackend {
         size: Option<[u32; 2]>,
         cancel: &CancelFlag,
     ) -> Result<WindowState, String>;
+    /// Every control of the window, unfiltered; read-only.
+    fn ui_elements(&self, id: &str, cancel: &CancelFlag) -> Result<Vec<UiElement>, String>;
     fn screenshot_app(
         &self,
         id: &str,
@@ -103,6 +106,10 @@ impl PlatformBackend for WindowsBackend {
     ) -> Result<WindowState, String> {
         let target = crate::desktop::resolve_window(id)?;
         crate::desktop::apply_window_op(&target, op, size, cancel)
+    }
+
+    fn ui_elements(&self, id: &str, cancel: &CancelFlag) -> Result<Vec<UiElement>, String> {
+        crate::ui::query(crate::desktop::resolve_window(id)?.hwnd, cancel)
     }
 
     fn screenshot_app(
@@ -196,6 +203,10 @@ impl PlatformBackend for UnsupportedBackend {
         _cancel: &CancelFlag,
     ) -> Result<WindowState, String> {
         Err("Window management currently requires Windows".into())
+    }
+
+    fn ui_elements(&self, _id: &str, _cancel: &CancelFlag) -> Result<Vec<UiElement>, String> {
+        Err("ui currently requires Windows".into())
     }
 
     fn screenshot_app(

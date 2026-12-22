@@ -16,6 +16,7 @@ mod screenshots;
 #[cfg(windows)]
 mod system_mouse;
 mod typing;
+mod ui;
 mod view;
 mod window_ops;
 
@@ -93,19 +94,16 @@ fn plain_err(message: String, cancel: &CancelFlag) -> RunError {
     }
 }
 
-#[cfg(windows)]
-type DefaultRunner = Runner<input::SystemMouse, backend::WindowsBackend>;
 #[cfg(not(windows))]
-type DefaultRunner = Runner<input::SystemMouse, backend::UnsupportedBackend>;
+use backend::UnsupportedBackend as NativeBackend;
+#[cfg(windows)]
+use backend::WindowsBackend as NativeBackend;
+
+type DefaultRunner = Runner<input::SystemMouse, NativeBackend>;
 
 fn make_runner(cancel: &CancelFlag) -> Result<DefaultRunner, RunError> {
     let mouse = system_mouse().map_err(|e| plain_err(e, cancel))?;
-    let engine = InputEngine::new(mouse);
-    #[cfg(windows)]
-    let runner = Runner::new(engine, backend::WindowsBackend);
-    #[cfg(not(windows))]
-    let runner = Runner::new(engine, backend::UnsupportedBackend);
-    Ok(runner)
+    Ok(Runner::new(InputEngine::new(mouse), NativeBackend))
 }
 
 #[cfg(windows)]
@@ -290,6 +288,18 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                     cancel,
                 ))
             }
+        }
+
+        Command::Ui { app_id, find, all } => {
+            let listing = ui::read(&NativeBackend, &app_id, find.as_deref(), all, cancel)
+                .map_err(|e| plain_err(e, cancel))?;
+            if mode != OutputMode::Json {
+                return Ok(output::ui_table(&listing));
+            }
+            if listing.more > 0 {
+                eprintln!("WARN: {} more, use --find", listing.more);
+            }
+            serde_json::to_string(&listing.items).map_err(|e| plain_err(e.to_string(), cancel))
         }
 
         Command::Clean {

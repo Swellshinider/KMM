@@ -10,6 +10,7 @@ use crate::{
     screenshots::{
         CleanReport, ConfigSource, DirUsage, EffectiveConfig, format_bytes, format_duration,
     },
+    ui::UiListing,
     view::CoordMap,
 };
 
@@ -35,7 +36,7 @@ impl OutputMode {
 pub(crate) fn sanitize_cell(value: &str) -> String {
     value
         .replace('|', "/")
-        .replace(['\r', '\n', '\t'], " ")
+        .replace(|c: char| c.is_control(), " ")
         .trim()
         .to_string()
 }
@@ -230,6 +231,21 @@ pub(crate) fn format_screenshot(
             ))
         }
     }
+}
+
+/// `Role|Name|At` rows; `At` is ready to pass to a click on the same window.
+pub(crate) fn ui_table(listing: &UiListing) -> String {
+    let mut out = String::from("Role|Name|At");
+    for item in &listing.items {
+        out.push_str(&format!(
+            "\n{}|{}|{},{}",
+            item.role, item.name, item.x, item.y
+        ));
+    }
+    if listing.more > 0 {
+        out.push_str(&format!("\n... {} more, use --find", listing.more));
+    }
+    out
 }
 
 pub(crate) fn format_clean(report: &CleanReport, mode: OutputMode) -> Result<String, String> {
@@ -487,7 +503,7 @@ pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<Strin
             summary
                 .steps
                 .iter()
-                .filter(|step| step.action == "screenshot")
+                .filter(|step| matches!(step.action.as_str(), "screenshot" | "ui"))
                 .map(|step| step.compact.clone())
                 .collect(),
             format!("OK {completed}/{total} actions"),
@@ -521,7 +537,7 @@ mod tests {
 
     #[test]
     fn sanitizes_table_cells() {
-        assert_eq!(sanitize_cell("A | B\nC\tD"), "A / B C D");
+        assert_eq!(sanitize_cell("A | B\nC\tD\u{1b}E"), "A / B C D E");
     }
 
     #[test]
@@ -564,6 +580,22 @@ mod tests {
                 .unwrap()
                 .ends_with("step 3/4: screenshot details (1ms)")
         );
+    }
+
+    #[test]
+    fn ui_table_lists_rows_and_reports_hidden_ones() {
+        let mut listing = UiListing {
+            items: vec![crate::ui::UiItem {
+                role: "button",
+                name: "Save".into(),
+                x: 612,
+                y: 344,
+            }],
+            more: 0,
+        };
+        assert_eq!(ui_table(&listing), "Role|Name|At\nbutton|Save|612,344");
+        listing.more = 12;
+        assert!(ui_table(&listing).ends_with("612,344\n... 12 more, use --find"));
     }
 
     #[test]
