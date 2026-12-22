@@ -7,12 +7,14 @@ use crate::{
     backend::PlatformBackend,
     cancel::{CancelFlag, sleep_cancellable},
     input::{Desktop, InputEngine, parse_key_combo},
+    output::screenshot_line,
     schema::{
         ActionSpec, AutomationFile, ExecutionMode, MAX_DELAY_MS, MAX_WAIT_MS, MouseButton,
         normalize_app_id,
     },
     screenshots::{app_slug, monitor_slug, prepare_output, prune_after_capture},
     typing::DEFAULT_HUMAN_CHAR_DELAY_MS,
+    view::CoordMap,
     window_ops::{FOCUS_DENIED, SnapSlot, WindowOp, WindowState, snap_path},
 };
 
@@ -26,6 +28,11 @@ const FOCUS_ATTEMPTS: u32 = 5;
 /// Snap Assist can grab the foreground right after a successful focus; the target must still
 /// own it after this pause before a key is sent.
 const FOCUS_STABLE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 150 });
+
+/// Suffix of a `window` step whose target could not get the foreground back.
+pub(crate) const NOT_FOREGROUND: &str = " (not foreground; run focus before further input)";
+
+const MAP_WITH_ABS: &str = "A map cannot be used with raw (abs) coordinates";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -68,14 +75,14 @@ pub(crate) struct ScreenshotResult {
     pub target: String,
     pub width: u32,
     pub height: u32,
-    pub scale_x: f64,
-    pub scale_y: f64,
+    pub map: Option<CoordMap>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct StepTrace {
     pub action: String,
     pub compact: String,
+    #[serde(skip)]
     pub verbose: String,
     pub elapsed_ms: u64,
 }
@@ -92,6 +99,8 @@ pub(crate) struct RunSummary {
 pub(crate) struct RunError {
     pub message: String,
     pub cancelled: bool,
+    /// Steps a failed batch completed before the error (`None` outside `run_automation`).
+    pub partial: Option<RunSummary>,
 }
 
 enum ResolvedCaptureTarget {
@@ -108,6 +117,26 @@ impl ResolvedCaptureTarget {
     }
 }
 
+/// Coordinate space of the target's default screenshot. The non-Windows primary display has no
+/// screenshots, so its coordinates stay physical.
+fn default_map(target: &Target, rect: &ResolvedRect) -> CoordMap {
+    let mut map = CoordMap::view(rect.width, rect.height);
+    if cfg!(not(windows)) && *target == Target::DefaultPrimary {
+        map.img = map.src;
+    }
+    map
+}
+
+fn check_fit(map: &CoordMap, rect: &ResolvedRect) -> Result<(), String> {
+    if map.fits(rect.width, rect.height) {
+        return Ok(());
+    }
+    Err(format!(
+        "Map {map} does not fit {} ({}x{} px); take a new screenshot",
+        rect.label, rect.width, rect.height
+    ))
+}
+
 /// Cancellable pause shared by `kmm wait` and the `wait` action; needs no input backend.
 pub(crate) fn wait_step(ms: u64, cancel: &CancelFlag) -> Result<(String, String), String> {
     if ms > MAX_WAIT_MS {
@@ -120,11 +149,17 @@ pub(crate) fn wait_step(ms: u64, cancel: &CancelFlag) -> Result<(String, String)
 pub(crate) struct Runner<M: Desktop, B: PlatformBackend> {
     input: InputEngine<M>,
     backend: B,
+    /// Map of a non-default screenshot (`--map`) that point coordinates refer to.
+    pub map: Option<CoordMap>,
 }
 
 impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
     pub(crate) fn new(input: InputEngine<M>, backend: B) -> Self {
-        Self { input, backend }
+        Self {
+            input,
+            backend,
+            map: None,
+        }
     }
 
     pub(crate) fn cursor_in_target(
@@ -132,28 +167,15 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         target: &Target,
     ) -> Result<(i32, i32, i32, i32, String), String> {
         let pos = self.input.position()?;
-        match target {
-            Target::Abs => Ok((pos.x, pos.y, pos.x, pos.y, "abs".into())),
-            Target::DefaultPrimary => {
-                #[cfg(windows)]
-                {
-                    let rect = self.backend.resolve_monitor(1)?;
-                    Ok((pos.x - rect.x, pos.y - rect.y, pos.x, pos.y, rect.label))
-                }
-                #[cfg(not(windows))]
-                {
-                    Ok((pos.x, pos.y, pos.x, pos.y, "monitor:1".into()))
-                }
-            }
-            Target::Monitor(id) => {
-                let rect = self.backend.resolve_monitor(*id)?;
-                Ok((pos.x - rect.x, pos.y - rect.y, pos.x, pos.y, rect.label))
-            }
-            Target::App(id) => {
-                let rect = self.backend.resolve_app(id)?;
-                Ok((pos.x - rect.x, pos.y - rect.y, pos.x, pos.y, rect.label))
-            }
-        }
+        let Some(rect) = self.resolve_rect(target)? else {
+            return Ok((pos.x, pos.y, pos.x, pos.y, "abs".into()));
+        };
+        let (x, y) = default_map(target, &rect).to_image(
+            i64::from(pos.x) - i64::from(rect.x),
+            i64::from(pos.y) - i64::from(rect.y),
+        );
+        let narrow = |v| i32::try_from(v).map_err(|_| "Cursor coordinate overflow");
+        Ok((narrow(x)?, narrow(y)?, pos.x, pos.y, rect.label))
     }
 
     fn resolve_rect(&self, target: &Target) -> Result<Option<ResolvedRect>, String> {
@@ -188,27 +210,25 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
     ) -> Result<(i32, i32, String), String> {
         let [x, y] = point;
         let Some(rect) = self.resolve_rect(target)? else {
+            if self.map.is_some() {
+                return Err(MAP_WITH_ABS.into());
+            }
             return Ok((x, y, "abs".into()));
         };
-        if x < 0
-            || y < 0
-            || i64::from(x) >= i64::from(rect.width)
-            || i64::from(y) >= i64::from(rect.height)
-        {
+        let map = self.map.unwrap_or_else(|| default_map(target, &rect));
+        check_fit(&map, &rect)?;
+        let Some((tx, ty)) = map.to_target(x, y) else {
             return Err(format!(
-                "Coordinates ({x},{y}) are outside {} ({}x{})",
-                rect.label, rect.width, rect.height
+                "Coordinates ({x},{y}) are outside {} ({}x{} in screenshot pixels)",
+                rect.label, map.img.0, map.img.1
             ));
-        }
-        let vx = rect
-            .x
-            .checked_add(x)
-            .ok_or("Resolved x coordinate overflow")?;
-        let vy = rect
-            .y
-            .checked_add(y)
-            .ok_or("Resolved y coordinate overflow")?;
-        Ok((vx, vy, rect.label))
+        };
+        let narrow = |v| i32::try_from(v).map_err(|_| "Resolved coordinate overflow");
+        Ok((
+            narrow(i64::from(rect.x) + tx)?,
+            narrow(i64::from(rect.y) + ty)?,
+            rect.label,
+        ))
     }
 
     pub(crate) fn run_action(
@@ -230,6 +250,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             Err(message) => Err(RunError {
                 message,
                 cancelled: cancel.is_cancelled(),
+                partial: None,
             }),
         }
     }
@@ -355,11 +376,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             } => {
                 let id = normalize_app_id(value)?;
                 let (state, foreground) = self.window_action(&id, *op, *size, *slot, cancel)?;
-                let note = if foreground {
-                    ""
-                } else {
-                    " (not foreground; run focus before further input)"
-                };
+                let note = if foreground { "" } else { NOT_FOREGROUND };
                 Ok((
                     format!("OK window {id} {state}{note}"),
                     format!("window app:{id} {} -> {state}{note}", op.as_str()),
@@ -619,6 +636,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 monitor,
                 crop,
                 max_size,
+                full,
             } => {
                 let capture_target = if let Some(app_id) = app.as_deref() {
                     ResolvedCaptureTarget::App(normalize_app_id(app_id)?)
@@ -652,10 +670,10 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 let result = match &capture_target {
                     ResolvedCaptureTarget::App(app_id) => self
                         .backend
-                        .screenshot_app(app_id, &path_buf, *crop, *max_size, cancel)?,
+                        .screenshot_app(app_id, &path_buf, *crop, *max_size, *full, cancel)?,
                     ResolvedCaptureTarget::Monitor(mon_id) => self
                         .backend
-                        .screenshot_monitor(*mon_id, &path_buf, *crop, *max_size, cancel)?,
+                        .screenshot_monitor(*mon_id, &path_buf, *crop, *max_size, *full, cancel)?,
                 };
 
                 let pruned_suffix =
@@ -664,15 +682,39 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                         _ => String::new(),
                     };
 
+                let line = screenshot_line(
+                    &result.output,
+                    result.width,
+                    result.height,
+                    &result.target,
+                    result.map,
+                );
                 Ok((
-                    format!("OK {} {}x{}", result.output, result.width, result.height),
-                    format!(
-                        "screenshot {} {}x{} ({}){pruned_suffix}",
-                        result.output, result.width, result.height, result.target
-                    ),
+                    format!("OK {line}"),
+                    format!("screenshot {line} ({}){pruned_suffix}", result.target),
                 ))
             }
         }
+    }
+
+    /// Rejects block maps that can never work before any input is sent. Window sizes are checked
+    /// only at each point, because earlier steps may resize the window.
+    fn check_block_maps(&self, file: &AutomationFile, cli_target: &Target) -> Result<(), String> {
+        for (idx, block) in file.automations.iter().enumerate() {
+            let Some(map) = &block.map else { continue };
+            let target = Target::from_optional(block.monitor, block.app.as_deref(), block.abs)
+                .unwrap_or_else(|| cli_target.clone());
+            let checked = match &target {
+                Target::App(_) => Ok(()),
+                _ => match self.resolve_rect(&target) {
+                    Ok(Some(rect)) => check_fit(map, &rect),
+                    Ok(None) => Err(MAP_WITH_ABS.into()),
+                    Err(err) => Err(err),
+                },
+            };
+            checked.map_err(|err| format!("automation[{}]: {err}", idx + 1))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run_automation(
@@ -683,8 +725,20 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
         cli_mode: Option<ExecutionMode>,
         cancel: &CancelFlag,
     ) -> Result<RunSummary, RunError> {
+        self.check_block_maps(file, cli_target)
+            .map_err(|message| RunError {
+                message,
+                cancelled: cancel.is_cancelled(),
+                partial: None,
+            })?;
         let total: usize = file.automations.iter().map(|b| b.actions.len()).sum();
         let started = Instant::now();
+        let summarize = |steps: Vec<StepTrace>| RunSummary {
+            completed: steps.len(),
+            total,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            steps,
+        };
         let mut steps = Vec::with_capacity(total);
         let mut global_step = 0usize;
         let file_mode = file.mode.or(cli_mode).unwrap_or_default();
@@ -693,6 +747,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
             let block_target =
                 Target::from_optional(block.monitor, block.app.as_deref(), block.abs)
                     .unwrap_or_else(|| cli_target.clone());
+            self.map = block.map;
             let block_mode = block.mode.unwrap_or(file_mode);
             let delay_ms = block
                 .delay_ms
@@ -710,6 +765,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                             action.name()
                         ),
                         cancelled: true,
+                        partial: Some(summarize(steps)),
                     });
                 }
                 match self.run_action(action, &block_target, block_mode, cancel) {
@@ -722,6 +778,7 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                                 err.message
                             ),
                             cancelled: err.cancelled,
+                            partial: Some(summarize(steps)),
                         });
                     }
                 }
@@ -735,17 +792,13 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                             action.name()
                         ),
                         cancelled: cancel.is_cancelled(),
+                        partial: Some(summarize(steps)),
                     });
                 }
             }
         }
 
-        Ok(RunSummary {
-            completed: steps.len(),
-            total,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            steps,
-        })
+        Ok(summarize(steps))
     }
 }
 

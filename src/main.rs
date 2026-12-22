@@ -16,6 +16,7 @@ mod screenshots;
 #[cfg(windows)]
 mod system_mouse;
 mod typing;
+mod view;
 mod window_ops;
 
 #[cfg(test)]
@@ -68,6 +69,12 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Err(err) => {
+            if let Some(partial) = &err.partial
+                && let Ok(text) = output::format_run(partial, mode)
+                && !text.is_empty()
+            {
+                println!("{text}");
+            }
             eprintln!("ERR: {}", err.message);
             ExitCode::from(if err.cancelled || cancel.is_cancelled() {
                 EXIT_CANCELLED
@@ -82,6 +89,7 @@ fn plain_err(message: String, cancel: &CancelFlag) -> RunError {
     RunError {
         message,
         cancelled: cancel.is_cancelled(),
+        partial: None,
     }
 }
 
@@ -116,9 +124,8 @@ fn start_emergency_hotkey(cancel: &CancelFlag) -> Option<native::HotkeyGuard> {
 fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<String, RunError> {
     let cli_exec_mode = command.cli_mode();
     let exec_mode = cli_exec_mode.unwrap_or_default();
+    let map = command.cli_map();
     match command {
-        Command::Actions => Ok(output::ACTIONS_TABLE.to_string()),
-
         Command::Monitors => {
             #[cfg(windows)]
             {
@@ -199,6 +206,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             output: output_path,
             crop,
             max_size,
+            full,
             no_cleanup,
         } => {
             #[cfg(windows)]
@@ -241,6 +249,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                         &resolved_path,
                         crop.map(Into::into),
                         max_size,
+                        full,
                         cancel,
                     )
                     .map_err(|e| plain_err(e, cancel))?
@@ -251,6 +260,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                         &resolved_path,
                         crop.map(Into::into),
                         max_size,
+                        full,
                         cancel,
                     )
                     .map_err(|e| plain_err(e, cancel))?
@@ -266,7 +276,15 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             }
             #[cfg(not(windows))]
             {
-                let _ = (app_id, monitor, output_path, crop, max_size, no_cleanup);
+                let _ = (
+                    app_id,
+                    monitor,
+                    output_path,
+                    crop,
+                    max_size,
+                    full,
+                    no_cleanup,
+                );
                 Err(plain_err(
                     "screenshot currently requires Windows".into(),
                     cancel,
@@ -367,6 +385,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
+            runner.map = map;
             let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
@@ -388,6 +407,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
+            runner.map = map;
             let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
@@ -409,6 +429,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
+            runner.map = map;
             let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
@@ -434,6 +455,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
+            runner.map = map;
             let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
@@ -457,6 +479,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
+            runner.map = map;
             let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }
@@ -482,6 +505,7 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 abs: None,
             };
             let mut runner = make_runner(cancel)?;
+            runner.map = map;
             let trace = runner.run_action(&action, &target.into_target(), exec_mode, cancel)?;
             output::format_step(&trace, mode).map_err(|e| plain_err(e, cancel))
         }

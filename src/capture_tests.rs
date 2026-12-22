@@ -55,28 +55,67 @@ fn crop_validation_rejects_empty_overflowing_and_oversized_sources() {
 }
 
 #[test]
-fn output_size_defaults_to_native_1_to_1_and_scales_when_max_edge_is_set() {
-    let crop = Region {
-        x: 0,
-        y: 0,
-        width: 2560,
-        height: 1440,
+fn capture_plan_reduces_by_default_and_maps_every_other_size() {
+    let plan = |crop: Option<[u32; 4]>, max_edge, full| {
+        let crop = crop.map(|[x, y, width, height]| Region {
+            x,
+            y,
+            width,
+            height,
+        });
+        plan_capture(2560, 1440, crop, max_edge, full).map(|(region, img, map)| {
+            (
+                [region.x, region.y, region.width, region.height],
+                img,
+                map.map(|m| m.to_string()),
+            )
+        })
     };
-    assert_eq!(output_size(crop, None), (2560, 1440));
-    assert_eq!(output_size(crop, Some(1600)), (1600, 900));
-    assert_eq!(output_size(crop, Some(4000)), (2560, 1440));
+    let whole = [0, 0, 2560, 1440];
+    assert_eq!(plan(None, None, false).unwrap(), (whole, (1280, 720), None));
     assert_eq!(
-        output_size(
-            Region {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 10000
-            },
-            Some(1600)
-        ),
-        (1, 1600)
+        plan(None, None, true).unwrap(),
+        (whole, (2560, 1440), Some("2560x1440:2560x1440+0,0".into()))
     );
+    assert_eq!(
+        plan(None, Some(640), false).unwrap(),
+        (whole, (640, 360), Some("2560x1440:640x360+0,0".into()))
+    );
+    // A small crop keeps native pixels; one touching the far corner stays inside the target.
+    assert_eq!(
+        plan(Some([880, 420, 400, 300]), None, false).unwrap(),
+        (
+            [1760, 840, 800, 600],
+            (800, 600),
+            Some("800x600:800x600+1760,840".into())
+        )
+    );
+    // A crop that is still large is reduced like the default screenshot, unless full.
+    let big = Some([0, 0, 1000, 700]);
+    assert_eq!(plan(big, None, false).unwrap().1, view_size(2000, 1400));
+    assert_eq!(plan(big, None, true).unwrap().1, (2000, 1400));
+    // Crops are in screenshot pixels, so physical ones are refused with the right size.
+    let err = plan(Some([1760, 840, 800, 600]), None, false).unwrap_err();
+    assert!(err.contains("1280x720"), "{err}");
+}
+
+#[test]
+fn every_crop_at_the_target_edges_is_nonempty_and_inside() {
+    for (width, height) in [(1366, 768), (1921, 1081), (1080, 1920), (2001, 2001)] {
+        let (vw, vh) = view_size(width, height);
+        for size in 1..=40 {
+            let crop = Region {
+                x: vw - size,
+                y: vh - size,
+                width: size,
+                height: size,
+            };
+            let (region, ..) = plan_capture(width, height, Some(crop), None, false).unwrap();
+            assert_eq!(validate_region(width, height, Some(region)), Ok(region));
+            assert_eq!(region.x + region.width, width);
+            assert_eq!(region.y + region.height, height);
+        }
+    }
 }
 
 #[test]

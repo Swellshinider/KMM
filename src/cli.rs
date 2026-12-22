@@ -9,6 +9,7 @@ use crate::{
         DirSetting, LimitSetting, parse_dir_setting, parse_duration_secs, parse_max_age_setting,
         parse_max_files_setting, parse_max_size_setting, parse_size_bytes,
     },
+    view::CoordMap,
     window_ops::{SnapSlot, WindowOp},
 };
 
@@ -17,7 +18,8 @@ use crate::{
     name = "kmm",
     version,
     about = "Standalone CLI for smooth local desktop automation",
-    disable_help_subcommand = false
+    disable_help_subcommand = false,
+    after_help = ROOT_HELP
 )]
 pub(crate) struct Cli {
     /// Detailed output for debugging
@@ -34,9 +36,16 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Clone, Copy, Args)]
 pub(crate) struct ModeArgs {
-    /// Execution mode: 'human' (default: curved mouse, natural typing with typos) or 'instant'
+    /// Execution mode: 'instant' (default) or 'human' (curved mouse, natural typing with typos)
     #[arg(long, value_enum)]
     pub mode: Option<ExecutionMode>,
+}
+
+#[derive(Debug, Clone, Copy, Args)]
+pub(crate) struct MapArgs {
+    /// Coordinates are pixels of a cropped or resized screenshot (copy the target and map flags it printed)
+    #[arg(long, value_name = "SWxSH:IWxIH+X,Y", conflicts_with = "abs")]
+    pub map: Option<CoordMap>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -204,7 +213,7 @@ pub(crate) enum Command {
         op: WindowCommand,
     },
 
-    /// Capture a 1:1 PNG screenshot of a window or monitor
+    /// Capture a PNG screenshot of a window or monitor (reduced to at most 1280 px)
     Screenshot {
         /// Window hex ID to capture (omit when using --monitor)
         #[arg(value_parser = normalize_app_id, conflicts_with = "monitor")]
@@ -218,13 +227,17 @@ pub(crate) enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Optional crop rectangle x,y,width,height
+        /// Crop x,y,width,height in default-screenshot pixels (saved in native detail when it fits)
         #[arg(long, value_parser = parse_crop)]
         crop: Option<CropSpec>,
 
-        /// Optional maximum edge in pixels (default: 1:1 native)
-        #[arg(long, value_parser = parse_positive_u32)]
+        /// Maximum edge in pixels, replacing the default limit
+        #[arg(long, value_parser = parse_positive_u32, conflicts_with = "full")]
         max_size: Option<u32>,
+
+        /// Save 1:1 native pixels (to keep or inspect; use --crop for precise clicks)
+        #[arg(long)]
+        full: bool,
 
         /// Skip opportunistic auto-prune when saving to the managed directory
         #[arg(long, conflicts_with = "output")]
@@ -264,16 +277,13 @@ pub(crate) enum Command {
         action: Option<ConfigCommand>,
     },
 
-    /// Print current cursor coordinates
+    /// Print cursor coordinates in the same space clicks use
     Cursor {
         #[command(flatten)]
         target: TargetArgs,
     },
 
-    /// List supported actions and flags
-    Actions,
-
-    /// Smoothly move the mouse to x,y
+    /// Move the mouse to x,y
     Move {
         /// Target coordinates x,y
         #[arg(value_parser = parse_point, allow_hyphen_values = true)]
@@ -282,7 +292,10 @@ pub(crate) enum Command {
         #[command(flatten)]
         target: TargetArgs,
 
-        /// Curved movement duration in ms (100-5000)
+        #[command(flatten)]
+        map: MapArgs,
+
+        /// Curved movement duration in ms (100-5000; human mode only)
         #[arg(long)]
         duration: Option<u64>,
 
@@ -298,6 +311,9 @@ pub(crate) enum Command {
 
         #[command(flatten)]
         target: TargetArgs,
+
+        #[command(flatten)]
+        map: MapArgs,
 
         #[command(flatten)]
         button: ButtonArgs,
@@ -316,13 +332,16 @@ pub(crate) enum Command {
         target: TargetArgs,
 
         #[command(flatten)]
+        map: MapArgs,
+
+        #[command(flatten)]
         button: ButtonArgs,
 
         #[command(flatten)]
         mode: ModeArgs,
     },
 
-    /// Smoothly move to x,y and click
+    /// Move to x,y and click
     MoveClick {
         /// Target coordinates x,y
         #[arg(value_parser = parse_point, allow_hyphen_values = true)]
@@ -332,9 +351,12 @@ pub(crate) enum Command {
         target: TargetArgs,
 
         #[command(flatten)]
+        map: MapArgs,
+
+        #[command(flatten)]
         button: ButtonArgs,
 
-        /// Curved movement duration in ms (100-5000)
+        /// Curved movement duration in ms (100-5000; human mode only)
         #[arg(long)]
         duration: Option<u64>,
 
@@ -359,13 +381,16 @@ pub(crate) enum Command {
         target: TargetArgs,
 
         #[command(flatten)]
+        map: MapArgs,
+
+        #[command(flatten)]
         button: ButtonArgs,
 
         #[command(flatten)]
         mode: ModeArgs,
     },
 
-    /// Smoothly drag from x1,y1 to x2,y2
+    /// Drag from x1,y1 to x2,y2
     Drag {
         /// Start coordinates x1,y1
         #[arg(value_parser = parse_point, allow_hyphen_values = true)]
@@ -379,9 +404,12 @@ pub(crate) enum Command {
         target: TargetArgs,
 
         #[command(flatten)]
+        map: MapArgs,
+
+        #[command(flatten)]
         button: ButtonArgs,
 
-        /// Drag movement duration in ms (100-5000)
+        /// Drag movement duration in ms (100-5000; human mode only)
         #[arg(long)]
         duration: Option<u64>,
 
@@ -533,11 +561,28 @@ impl Command {
             _ => None,
         }
     }
+
+    /// `--map` given on the command line, for the commands that take coordinates.
+    pub(crate) fn cli_map(&self) -> Option<CoordMap> {
+        match self {
+            Self::Move { map, .. }
+            | Self::Click { map, .. }
+            | Self::DoubleClick { map, .. }
+            | Self::MoveClick { map, .. }
+            | Self::Hold { map, .. }
+            | Self::Drag { map, .. } => map.map,
+            _ => None,
+        }
+    }
 }
+
+const ROOT_HELP: &str = "\
+Coordinates are pixels of the target's default screenshot; if a screenshot line ends with --app/--monitor and --map, pass those flags with them.
+Batch multi-step work in one call with 'kmm run -' (JSON on stdin; see 'kmm run --help').";
 
 const RUN_JSON_HELP: &str = "\
 JSON schema example:
-  {\"delay_ms\":100,\"mode\":\"human\",\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
+  {\"delay_ms\":100,\"automations\":[{\"app\":\"1a04f2\",\"actions\":[
     {\"type\":\"focus\",\"value\":\"1a04f2\"},
     {\"type\":\"window\",\"value\":\"1a04f2\",\"op\":\"snap\",\"slot\":\"left\"},
     {\"type\":\"move-click\",\"value\":[123,456],\"button\":\"left\"},
@@ -550,9 +595,10 @@ JSON schema example:
     {\"type\":\"screenshot\",\"output\":\"out.png\"}
   ]}]}
 
-Modes (on file, block, or action): \"mode\":\"human\" (default) | \"mode\":\"instant\"
+Modes (on file, block, or action): \"mode\":\"instant\" (default) | \"mode\":\"human\"
 Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
-Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune
+Coordinates: pixels of the target's default screenshot; for a cropped or resized one, set its printed target and map on the block: \"app\":\"1a04f2\",\"map\":\"800x600:800x600+400,200\"
+Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune; options \"crop\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300}, \"max_size\":800, \"full\":true
 Window ops: minimize, maximize, restore, resize (\"size\":[w,h]), snap (\"slot\":left|right|top-left|top-right|bottom-left|bottom-right), unsnap
 Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot";
 
@@ -764,6 +810,17 @@ mod tests {
         let cli = parse(&["drag", "1,1", "5,5", "--mode", "instant"]).unwrap();
         assert_eq!(cli.command.cli_mode(), Some(ExecutionMode::Instant));
         assert_eq!(parse(&["type", "x"]).unwrap().command.cli_mode(), None);
+        let map = "800x600:800x600+400,200";
+        for command in [
+            &["move", "1,1", "--map", map][..],
+            &["click", "1,1", "--map", map, "--app", "1a"],
+            &["double-click", "1,1", "--map", map],
+            &["move-click", "1,1", "--map", map],
+            &["hold", "5", "1,1", "--map", map],
+            &["drag", "1,1", "5,5", "--map", map, "--monitor", "2"],
+        ] {
+            assert_eq!(parse(command).unwrap().command.cli_map(), map.parse().ok());
+        }
     }
 
     #[test]
@@ -784,6 +841,17 @@ mod tests {
                 "a.png",
                 "--no-cleanup",
             ],
+            &[
+                "screenshot",
+                "--monitor",
+                "1",
+                "--full",
+                "--max-size",
+                "800",
+            ],
+            &["click", "1,1", "--map", "800x600"],
+            &["click", "1,1", "--abs", "--map", "8x6:8x6+0,0"],
+            &["run", "-", "--map", "8x6:8x6+0,0"],
             &["clean", "--all", "--keep", "5"],
             &["clean", "--policy", "--older-than", "1h"],
             &["clean", "--all", "--policy"],

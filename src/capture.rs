@@ -50,6 +50,7 @@ use windows::{
 use crate::{
     cancel::CancelFlag,
     desktop::{MonitorInfo, MonitorList, WindowInfo, WindowTarget},
+    view::{CoordMap, output_size, view_size},
 };
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -80,6 +81,9 @@ pub(crate) struct CaptureMetadata {
     pub dpi: u32,
     pub scale_x: f64,
     pub scale_y: f64,
+    /// Set when the image is not the default screenshot, whose coordinates need no map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map: Option<CoordMap>,
 }
 
 pub(crate) struct CapturedImage {
@@ -195,21 +199,49 @@ pub(crate) fn validate_region(
     Ok(region)
 }
 
-/// Computes output dimensions. `max_edge: None` preserves 1:1 native pixels.
-pub(crate) fn output_size(region: Region, max_edge: Option<u32>) -> (u32, u32) {
-    let Some(limit) = max_edge else {
-        return (region.width, region.height);
-    };
-    let limit = limit.max(1);
-    let edge = region.width.max(region.height);
-    if edge <= limit {
-        (region.width, region.height)
-    } else {
-        (
-            (u64::from(region.width) * u64::from(limit) / u64::from(edge)).max(1) as u32,
-            (u64::from(region.height) * u64::from(limit) / u64::from(edge)).max(1) as u32,
-        )
+type CapturePlan = (Region, (u32, u32), Option<CoordMap>);
+
+/// Resolves the physical region to capture, the saved image size, and the map to print for a
+/// non-default capture. `crop` is given in pixels of the target's default screenshot.
+fn plan_capture(
+    width: u32,
+    height: u32,
+    crop: Option<Region>,
+    max_edge: Option<u32>,
+    full: bool,
+) -> Result<CapturePlan, String> {
+    let mut region = validate_region(width, height, None)?;
+    if let Some(crop) = crop {
+        let (view_w, view_h) = view_size(width, height);
+        validate_region(view_w, view_h, Some(crop)).map_err(|_| {
+            format!(
+                "Capture crop must be a nonempty rectangle inside the {view_w}x{view_h} default screenshot"
+            )
+        })?;
+        // Rounding both edges keeps the region nonempty and inside the target.
+        let edge = |v: u32, view: u32, native: u32| {
+            ((2 * u64::from(v) * u64::from(native) + u64::from(view)) / (2 * u64::from(view)))
+                as u32
+        };
+        let (x, y) = (edge(crop.x, view_w, width), edge(crop.y, view_h, height));
+        region = Region {
+            x,
+            y,
+            width: edge(crop.x + crop.width, view_w, width) - x,
+            height: edge(crop.y + crop.height, view_h, height) - y,
+        };
     }
+    let img = match max_edge {
+        _ if full => (region.width, region.height),
+        Some(limit) => output_size(region.width, region.height, limit),
+        None => view_size(region.width, region.height),
+    };
+    let map = (crop.is_some() || max_edge.is_some() || full).then_some(CoordMap {
+        src: (region.width, region.height),
+        img,
+        offset: (region.x, region.y),
+    });
+    Ok((region, img, map))
 }
 
 fn unchanged(before: &WindowInfo, after: &WindowInfo) -> Result<(), String> {
@@ -251,9 +283,18 @@ pub(crate) fn capture_window_to_file(
     output_path: &Path,
     region: Option<Region>,
     max_edge: Option<u32>,
+    full: bool,
     cancel: &CancelFlag,
 ) -> Result<CaptureMetadata, String> {
-    let image = capture_window(target, monitors, output_path, region, max_edge, cancel)?;
+    let image = capture_window(
+        target,
+        monitors,
+        output_path,
+        region,
+        max_edge,
+        full,
+        cancel,
+    )?;
     write_png_file(output_path, &image.png_bytes)?;
     Ok(image.metadata)
 }
@@ -263,9 +304,10 @@ pub(crate) fn capture_monitor_to_file(
     output_path: &Path,
     region: Option<Region>,
     max_edge: Option<u32>,
+    full: bool,
     cancel: &CancelFlag,
 ) -> Result<CaptureMetadata, String> {
-    let image = capture_monitor(monitor, output_path, region, max_edge, cancel)?;
+    let image = capture_monitor(monitor, output_path, region, max_edge, full, cancel)?;
     write_png_file(output_path, &image.png_bytes)?;
     Ok(image.metadata)
 }
@@ -281,6 +323,7 @@ fn capture_window(
     output_path: &Path,
     region: Option<Region>,
     max_edge: Option<u32>,
+    full: bool,
     cancel: &CancelFlag,
 ) -> Result<CapturedImage, String> {
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
@@ -292,8 +335,13 @@ fn capture_window(
     if before.minimized || !before.single_monitor {
         return Err("Capture requires a non-minimized window wholly on one display".into());
     }
-    let region = validate_region(before.bounds.width, before.bounds.height, region)?;
-    let (width, height) = output_size(region, max_edge);
+    let (region, (width, height), map) = plan_capture(
+        before.bounds.width,
+        before.bounds.height,
+        region,
+        max_edge,
+        full,
+    )?;
 
     let mut affinity = 0;
     // SAFETY: reads the selected top-level window's capture-exclusion flags.
@@ -349,6 +397,7 @@ fn capture_window(
             dpi: before.dpi,
             scale_x: f64::from(region.width) / f64::from(width),
             scale_y: f64::from(region.height) / f64::from(height),
+            map,
         },
         png_bytes,
     })
@@ -359,14 +408,20 @@ fn capture_monitor(
     output_path: &Path,
     region: Option<Region>,
     max_edge: Option<u32>,
+    full: bool,
     cancel: &CancelFlag,
 ) -> Result<CapturedImage, String> {
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     check(cancel, deadline)?;
     let _dpi = DpiGuard::new()?;
     let _apartment = Apartment::new()?;
-    let region = validate_region(monitor.bounds.width, monitor.bounds.height, region)?;
-    let (width, height) = output_size(region, max_edge);
+    let (region, (width, height), map) = plan_capture(
+        monitor.bounds.width,
+        monitor.bounds.height,
+        region,
+        max_edge,
+        full,
+    )?;
 
     let interop = init_wgc_interop()?;
     // SAFETY: `hmonitor` comes from EnumDisplayMonitors; CreateForMonitor borrows it.
@@ -405,6 +460,7 @@ fn capture_monitor(
             dpi: monitor.dpi,
             scale_x: f64::from(region.width) / f64::from(width),
             scale_y: f64::from(region.height) / f64::from(height),
+            map,
         },
         png_bytes,
     })

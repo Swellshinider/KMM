@@ -156,6 +156,7 @@ impl PlatformBackend for FakeBackend {
         output: &Path,
         _crop: Option<CropSpec>,
         _max_size: Option<u32>,
+        full: bool,
         _cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String> {
         let rect = self.resolve_app(id)?;
@@ -164,8 +165,7 @@ impl PlatformBackend for FakeBackend {
             target: rect.label,
             width: rect.width,
             height: rect.height,
-            scale_x: 1.0,
-            scale_y: 1.0,
+            map: full.then_some(CoordMap::view(rect.width, rect.height)),
         })
     }
 
@@ -175,6 +175,7 @@ impl PlatformBackend for FakeBackend {
         output: &Path,
         _crop: Option<CropSpec>,
         _max_size: Option<u32>,
+        full: bool,
         _cancel: &CancelFlag,
     ) -> Result<ScreenshotResult, String> {
         let rect = self.resolve_monitor(id)?;
@@ -183,8 +184,7 @@ impl PlatformBackend for FakeBackend {
             target: rect.label,
             width: rect.width,
             height: rect.height,
-            scale_x: 1.0,
-            scale_y: 1.0,
+            map: full.then_some(CoordMap::view(rect.width, rect.height)),
         })
     }
 }
@@ -215,7 +215,8 @@ fn translates_monitor_and_app_relative_coordinates_to_virtual_desktop() {
     let (mut runner, state) = setup();
     let cancel = CancelFlag::new();
 
-    // Monitor 2 origin is (-1080, 0), so (100, 50) -> (-980, 50).
+    // Monitor 2 origin is (-1080, 0), size 1080x1920, view 720x1280,
+    // so the center of view pixel (100, 50) is physical (150, 75) -> (-930, 75).
     let move_mon2 = ActionSpec::Move {
         value: [100, 50],
         duration_ms: Some(100),
@@ -232,7 +233,7 @@ fn translates_monitor_and_app_relative_coordinates_to_virtual_desktop() {
             &cancel,
         )
         .unwrap();
-    assert_eq!(state.lock().unwrap().position, (-980, 50));
+    assert_eq!(state.lock().unwrap().position, (-930, 75));
 
     // App 1a04f2 origin is (-980, 200), so (10, 20) -> (-970, 220).
     let move_app = ActionSpec::Move {
@@ -272,6 +273,72 @@ fn translates_monitor_and_app_relative_coordinates_to_virtual_desktop() {
         .unwrap_err();
     assert!(err.message.contains("outside app:1a04f2"));
     assert_eq!(state.lock().unwrap().position, (-970, 220));
+}
+
+fn run_json(
+    runner: &mut Runner<FakeMouse, FakeBackend>,
+    target: &Target,
+    json: &str,
+) -> Result<RunSummary, RunError> {
+    let file = parse_and_validate(json).unwrap();
+    runner.run_automation(&file, target, Some(0), None, &CancelFlag::new())
+}
+
+#[test]
+fn points_and_cursor_use_the_default_screenshot_space_of_a_large_monitor() {
+    let (mut runner, state) = setup();
+    let json = r#"{ "automations": [{ "monitor": 1, "actions": [
+        { "type": "drag", "from": [0, 0], "to": [1279, 719] }
+    ] }] }"#;
+    run_json(&mut runner, &Target::Abs, json).unwrap();
+    assert!(state.lock().unwrap().events.contains(&Event::Move(1, 1)));
+    assert_eq!(state.lock().unwrap().position, (2559, 1439));
+    let monitor = Target::Monitor(1);
+    let cursor = runner.cursor_in_target(&monitor).unwrap();
+    assert_eq!(cursor, (1279, 719, 2559, 1439, "monitor:1".into()));
+
+    // A physical coordinate is refused with the size the agent should be using.
+    let err = runner.resolve_point([1280, 10], &monitor).unwrap_err();
+    assert!(err.contains("1280x720 in screenshot pixels"), "{err}");
+    assert_eq!(
+        runner.resolve_point([1280, 10], &Target::Abs).unwrap(),
+        (1280, 10, "abs".into())
+    );
+
+    state.lock().unwrap().position = (-1, 5);
+    let cursor = runner.cursor_in_target(&monitor).unwrap();
+    assert_eq!((cursor.0, cursor.1), (-1, 2));
+}
+
+#[test]
+fn block_map_applies_to_its_block_only_and_must_fit_the_target() {
+    let (mut runner, state) = setup();
+    let json = r#"{ "automations": [
+        { "monitor": 1, "map": "800x600:400x300+1000,200", "actions": [{ "type": "move", "value": [10, 20] }] },
+        { "monitor": 1, "actions": [{ "type": "move", "value": [10, 20] }] }
+    ] }"#;
+    run_json(&mut runner, &Target::DefaultPrimary, json).unwrap();
+    assert_eq!(
+        state.lock().unwrap().events,
+        [Event::Move(1021, 241), Event::Move(21, 41)]
+    );
+
+    // Impossible maps are refused before the first step; a window may still be resized by the
+    // batch, so its fit is checked only at the point.
+    let json = r#"{ "automations": [
+        { "actions": [{ "type": "key", "value": "enter" }] },
+        { "map": "800x600:800x600+2000,0", "actions": [{ "type": "click", "value": [10, 20] }] }
+    ] }"#;
+    for (target, expected, events) in [
+        (Target::Abs, "automation[2]: A map cannot be used", 0),
+        (Target::Monitor(1), "automation[2]: Map ", 0),
+        (Target::App("1a04f2".into()), "step 2/2 (click): Map ", 1),
+    ] {
+        state.lock().unwrap().events.clear();
+        let err = run_json(&mut runner, &target, json).unwrap_err();
+        assert!(err.message.starts_with(expected), "{}", err.message);
+        assert_eq!(state.lock().unwrap().events.len(), events);
+    }
 }
 
 fn window_action(
@@ -530,6 +597,70 @@ fn batch_run_executes_multi_block_and_fails_fast_on_error() {
 }
 
 #[test]
+fn failed_batch_keeps_completed_steps_and_defaults_to_instant() {
+    let (mut runner, _) = setup();
+    let file = parse_and_validate(
+        r#"{ "delay_ms": 0, "automations": [{ "monitor": 1, "actions": [
+            { "type": "move", "value": [300, 300] },
+            { "type": "screenshot", "output": "shot.png" },
+            { "type": "click", "value": [9999, 10] },
+            { "type": "type", "value": "never-sent" }
+        ] }] }"#,
+    )
+    .unwrap();
+    let err = runner
+        .run_automation(
+            &file,
+            &Target::DefaultPrimary,
+            None,
+            None,
+            &CancelFlag::new(),
+        )
+        .unwrap_err();
+    assert!(err.message.starts_with("step 3/4 (click):"));
+    let partial = err.partial.unwrap();
+    assert_eq!((partial.completed, partial.total), (2, 4));
+    assert!(partial.steps[0].verbose.contains("mode=instant"));
+    assert_eq!(partial.steps[1].compact, "OK shot.png 2560x1440");
+}
+
+#[test]
+fn cancelled_batch_keeps_completed_steps() {
+    // Cancelled on the click's button release, so the click completes and the batch stops
+    // before the next step (delay 0) or in the pause after it (delay 50).
+    for (delay, message) in [(0, "step 3/3 (wait):"), (50, "after step 2/3 (click):")] {
+        let (mouse, state) = FakeMouse::new();
+        state.lock().unwrap().position = (100, 100);
+        let cancel = CancelFlag::new();
+        let mut mouse = mouse;
+        let hook = cancel.clone();
+        mouse.after_event = Some(Box::new(move |event| {
+            if matches!(event, Event::Button(_, enigo::Direction::Release)) {
+                hook.cancel();
+            }
+        }));
+        let mut runner = Runner::new(InputEngine::new(mouse), FakeBackend::new());
+        let file = parse_and_validate(
+            r#"{ "automations": [{ "actions": [
+                { "type": "screenshot", "output": "shot.png" },
+                { "type": "click" },
+                { "type": "wait", "value": 1 }
+            ] }] }"#,
+        )
+        .unwrap();
+        let err = runner
+            .run_automation(&file, &Target::DefaultPrimary, Some(delay), None, &cancel)
+            .unwrap_err();
+        assert!(err.cancelled);
+        assert!(err.message.starts_with(message), "{}", err.message);
+        assert_eq!(
+            err.partial.unwrap().steps[0].compact,
+            "OK shot.png 2560x1440"
+        );
+    }
+}
+
+#[test]
 fn mode_precedence_and_instant_mode_preserves_inter_action_delay() {
     let (mut runner, state) = setup();
     let json = r#"{
@@ -576,8 +707,8 @@ fn mode_precedence_and_instant_mode_preserves_inter_action_delay() {
     );
 
     let events = state.lock().unwrap().events.clone();
-    // Step 1 (instant move to 300,300) is the very first event.
-    assert_eq!(events[0], Event::Move(300, 300));
+    // Step 1 (instant move to 300,300, physical 601,601 on the 2560x1440 monitor) is the very first event.
+    assert_eq!(events[0], Event::Move(601, 601));
     // Step 2 (instant type "fast") immediately follows with no typos/backspaces.
     assert_eq!(
         &events[1..5],
@@ -598,8 +729,8 @@ fn mode_precedence_and_instant_mode_preserves_inter_action_delay() {
         })
         .collect();
     assert!(moves_after_type.len() > 3);
-    assert_eq!(moves_after_type[moves_after_type.len() - 2], (500, 500));
-    assert_eq!(moves_after_type[moves_after_type.len() - 1], (600, 600));
+    assert_eq!(moves_after_type[moves_after_type.len() - 2], (1001, 1001));
+    assert_eq!(moves_after_type[moves_after_type.len() - 1], (1201, 1201));
 }
 
 #[test]
@@ -614,6 +745,7 @@ fn screenshot_action_normalizes_hex_app_id_and_validates_target_before_capture()
         monitor: None,
         crop: None,
         max_size: None,
+        full: false,
     };
     let trace = runner
         .run_action(
@@ -626,6 +758,20 @@ fn screenshot_action_normalizes_hex_app_id_and_validates_target_before_capture()
     assert_eq!(trace.compact, "OK explicit.png 800x600");
     assert!(trace.verbose.contains("(app:1a04f2)"));
 
+    // A non-default capture prints every flag needed to click on it.
+    let json = r#"{ "automations": [{ "app": "0x1A04F2", "actions": [
+        { "type": "screenshot", "output": "a.png", "full": true },
+        { "type": "screenshot", "output": "b.png", "full": true, "monitor": 1 }
+    ] }] }"#;
+    let steps = run_json(&mut runner, &Target::DefaultPrimary, json)
+        .unwrap()
+        .steps;
+    assert_eq!(
+        steps[0].compact,
+        "OK a.png 800x600 --app 1a04f2 --map 800x600:800x600+0,0"
+    );
+    assert!(steps[1].compact.contains(" --monitor 1 --map "));
+
     // Non-existent target fails fast even when output is omitted.
     let missing = ActionSpec::Screenshot {
         output: None,
@@ -633,6 +779,7 @@ fn screenshot_action_normalizes_hex_app_id_and_validates_target_before_capture()
         monitor: None,
         crop: None,
         max_size: None,
+        full: false,
     };
     let err = runner
         .run_action(
