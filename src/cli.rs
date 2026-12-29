@@ -195,12 +195,16 @@ pub(crate) enum Command {
     /// List connected monitors
     Monitors,
 
-    /// List visible windows (optionally filtered by monitor ID)
+    /// List visible windows (optionally filtered by monitor ID or name)
     #[command(alias = "windows")]
     Apps {
         /// Optional monitor ID (from 'kmm monitors')
         #[arg(value_parser = parse_positive_u32)]
         monitor_id: Option<u32>,
+
+        /// Only windows whose name contains this text (ignores case)
+        #[arg(long)]
+        find: Option<String>,
     },
 
     /// Focus (and restore if minimized) a window by hex ID
@@ -639,6 +643,7 @@ impl Command {
 
 const ROOT_HELP: &str = "\
 Coordinates are pixels of the target's default screenshot; if a screenshot line ends with --app/--monitor and --map, pass those flags with them.
+To find a window's id by part of its title, use 'kmm apps --find <text>'.
 To find a control, try 'kmm ui <app_id> --find <text>' first: it prints Role|Name|At, and At works in 'kmm click <At> --app <app_id>'. If nothing useful is listed, take a screenshot.
 Batch multi-step work in one call with 'kmm run -' (JSON on stdin; see 'kmm run --help').
 To read a terminal's output use 'kmm text <app_id>'. Administrator windows need a session: 'kmm session start' (one UAC prompt), then add --session <id> to each command.";
@@ -716,13 +721,31 @@ mod tests {
         assert!(matches!(
             parse(&["apps", "1"]).unwrap().command,
             Command::Apps {
-                monitor_id: Some(1)
+                monitor_id: Some(1),
+                find: None,
             }
         ));
         assert!(matches!(
             parse(&["windows"]).unwrap().command,
-            Command::Apps { monitor_id: None }
+            Command::Apps {
+                monitor_id: None,
+                find: None,
+            }
         ));
+        for (args, monitor) in [
+            (&["apps", "--find", "Save"][..], None),
+            (&["apps", "1", "--find", "Save"], Some(1)),
+            (&["windows", "--find", "Save"], None),
+        ] {
+            assert!(
+                matches!(
+                    parse(args).unwrap().command,
+                    Command::Apps { monitor_id, find: Some(ref text) }
+                        if monitor_id == monitor && text == "Save"
+                ),
+                "{args:?}"
+            );
+        }
         assert!(matches!(
             parse(&["focus", "0x1A04F2"]).unwrap().command,
             Command::Focus { ref app_id } if app_id == "1a04f2"
@@ -896,6 +919,7 @@ mod tests {
     fn rejects_conflicting_and_invalid_arguments() {
         for bad in [
             &["apps", "0"][..],
+            &["apps", "--find"],
             &["focus", "not-hex"],
             &["ui"],
             &["ui", "not-hex"],

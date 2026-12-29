@@ -173,15 +173,16 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
             }
         }
 
-        Command::Apps { monitor_id } => {
+        Command::Apps { monitor_id, find } => {
             #[cfg(windows)]
             {
-                let apps = desktop::list_apps(monitor_id).map_err(|e| plain_err(e, cancel))?;
+                let apps = desktop::list_apps(monitor_id, find.as_deref())
+                    .map_err(|e| plain_err(e, cancel))?;
                 output::format_apps(&apps, monitor_id, mode).map_err(|e| plain_err(e, cancel))
             }
             #[cfg(not(windows))]
             {
-                let _ = monitor_id;
+                let _ = (monitor_id, find);
                 Err(plain_err("apps currently requires Windows".into(), cancel))
             }
         }

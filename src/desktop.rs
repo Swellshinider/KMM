@@ -34,6 +34,7 @@ use crate::{
     cancel::{CancelFlag, sleep_cancellable},
     input::use_physical_pixels,
     motion::Rect,
+    output::name_contains,
     window_ops::{WindowState, classify},
 };
 
@@ -369,7 +370,25 @@ unsafe extern "system" fn collect_windows(hwnd: HWND, data: LPARAM) -> i32 {
     1
 }
 
-pub(crate) fn list_apps(monitor_filter: Option<u32>) -> Result<Vec<WindowInfo>, String> {
+/// The whole window title; `WindowInfo` keeps only its first 300 UTF-16 units. The buffer is
+/// fixed because `GetWindowTextLengthW` messages the window, which would block on a hung one.
+fn full_title(hwnd: HWND) -> String {
+    let mut title = vec![0u16; 32768];
+    // SAFETY: the writable buffer has the declared capacity; the handle is only borrowed.
+    let length = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+    String::from_utf16_lossy(&title[..length.max(0) as usize])
+}
+
+/// Whether a window passes the `apps` monitor and `--find` filters.
+fn listed(monitor_id: u32, name: &str, monitor_filter: Option<u32>, find: Option<&str>) -> bool {
+    monitor_filter.is_none_or(|filter| filter == monitor_id)
+        && find.is_none_or(|text| name_contains(name, text))
+}
+
+pub(crate) fn list_apps(
+    monitor_filter: Option<u32>,
+    find: Option<&str>,
+) -> Result<Vec<WindowInfo>, String> {
     let monitors = list_monitors()?;
     if let Some(monitor_id) = monitor_filter {
         let _ = monitors.by_id(monitor_id)?;
@@ -399,12 +418,14 @@ pub(crate) fn list_apps(monitor_filter: Option<u32>) -> Result<Vec<WindowInfo>, 
         let Ok(info) = target.snapshot(&monitors) else {
             continue;
         };
-        if let Some(filter) = monitor_filter
-            && info.monitor_id != filter
-        {
-            continue;
+        // An untitled window is searched by the name it is listed with (its application).
+        let title = find
+            .map(|_| full_title(hwnd as HWND))
+            .filter(|title| !title.trim().is_empty());
+        let name = title.as_deref().unwrap_or(&info.name);
+        if listed(info.monitor_id, name, monitor_filter, find) {
+            windows.push(info);
         }
-        windows.push(info);
     }
     Ok(windows)
 }

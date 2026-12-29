@@ -12,7 +12,7 @@ an opt-in session that the user approves once.
 
 ## Scope
 
-- **Discovery**: `kmm monitors`, `kmm apps [monitor_id]` (alias `windows`), `kmm cursor`.
+- **Discovery**: `kmm monitors`, `kmm apps [monitor_id] [--find <text>]` (alias `windows`; `--find` lists the windows whose full title contains the text, ignoring case, and acts on none), `kmm cursor`.
 - **Window state (Windows)**: `kmm window <app_id> minimize|maximize|restore|resize <WxH>|snap <slot>|unsnap` and the JSON `window` action; `kmm apps` reports `State` (`normal`, `minimized`, `maximized`, or a docked slot).
 - **Window & Capture (Windows)**: `kmm focus <app_id>`, `kmm screenshot <app_id> [-o <path>]`, `kmm screenshot --monitor <id> [-o <path>]` (reduced by default to a long edge of at most 1280 px and 1568 visual tokens; optional `--crop`, `--max-size`, `--full` for 1:1 native, and `--no-cleanup`; omitting `-o` stores in KMM's managed temp directory with opportunistic auto-prune).
 - **Window as text (Windows)**: `kmm ui <app_id> [--find <text>] [--all]` and the JSON `ui` action list controls as `Role|Name|At` through UI Automation, with `At` in click coordinates (at most 100 rows, names cut at 60 characters).

@@ -48,6 +48,14 @@ pub(crate) fn sanitize_cell(value: &str) -> String {
         .to_string()
 }
 
+/// The `--find` rule: `name` contains `text`, ignoring case. Both are sanitized like table cells,
+/// so text copied from a listing matches.
+pub(crate) fn name_contains(name: &str, text: &str) -> bool {
+    sanitize_cell(name)
+        .to_lowercase()
+        .contains(&sanitize_cell(text).to_lowercase())
+}
+
 #[cfg(windows)]
 pub(crate) fn format_monitors(list: &MonitorList, mode: OutputMode) -> Result<String, String> {
     match mode {
@@ -565,6 +573,38 @@ mod tests {
     fn sanitizes_table_cells() {
         assert_eq!(sanitize_cell("A | B\nC\tD\u{1b}E"), "A / B C D E");
         assert_eq!(sanitize_cell("A\u{2028}B\u{202e}C\u{2066}D"), "A B C D");
+    }
+
+    #[test]
+    fn name_search_ignores_case_but_not_accents() {
+        for (name, text) in [
+            ("Notepad - Save As", "save as"),
+            ("Relatório de AÇÃO", "ação"),
+            ("relatório de ação", "AÇÃO"),
+            ("Édition", "é"),
+            ("Inbox | Mail", "inbox | mail"),
+            ("Inbox | Mail", "inbox / mail"),
+            ("anything", "  "),
+        ] {
+            assert!(name_contains(name, text), "{name:?} {text:?}");
+        }
+        for (name, text) in [("Notepad", "Save"), ("é", "e"), ("e", "é")] {
+            assert!(!name_contains(name, text), "{name:?} {text:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_apps_prints_only_the_header_or_an_empty_array() {
+        assert_eq!(
+            format_apps(&[], None, OutputMode::Compact).unwrap(),
+            "Id|Monitor|Name|Position(px)|Size(px)|State"
+        );
+        assert_eq!(
+            format_apps(&[], Some(1), OutputMode::Compact).unwrap(),
+            "Id|Name|Position(px)|Size(px)|State"
+        );
+        assert_eq!(format_apps(&[], None, OutputMode::Json).unwrap(), "[]");
     }
 
     #[test]
