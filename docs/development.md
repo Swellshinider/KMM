@@ -83,5 +83,5 @@ Report validation evidence separately in three classes:
 
 - Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
 - Window snapping on multiple monitors, other Windows builds, and elevated windows; physical `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
-- Elevated sessions: verified on Windows 11 build 26200 (UAC approval, `focus`, `type`, `key`, `text` against an administrator Windows Terminal, `stop`). The later hardening of the pipe and helper was checked without elevation only. Not verified: a declined prompt, approval with a separate administrator account, and the `Ctrl+Alt+F9` key-state fallback of a non-session command while an elevated window has the foreground.
+- Elevated sessions: verified on Windows 11 build 26200 (UAC approval, `focus`, `type`, `key`, `text` against an administrator Windows Terminal, `stop`). While it was open, renaming `kmm.exe` and a wrong secret were refused. Not verified: a declined prompt, approval with a separate administrator account, and the `Ctrl+Alt+F9` key-state fallback of a non-session command while an elevated window has the foreground.
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.
