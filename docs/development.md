@@ -61,6 +61,12 @@ events — never a personal application):
    `hold`, and a final `screenshot` on the disposable window (verify the screenshot line before
    `OK n/n actions`, and that a failing later step still prints it before `ERR:`).
 
+8. `kmm text <id>` on disposable Windows Terminal (two panes, two tabs) and classic console windows; a non-terminal window must be refused.
+9. `kmm session start --no-elevate` (no UAC prompt): run a batch, then check that no button stays held after killing the client, pressing `Ctrl+Alt+F9` (idle, busy, and during a non-session command), and closing the session window. Elevated: `kmm session start` against an administrator terminal you opened for the test, with read-only commands.
+
+Select the session window by its exact title (`kmm session`) and owning process before
+closing it from a script; a loose title match can hit a personal window.
+
 The capture backend pins `GraphicsCapture.dll` for the `kmm` process lifetime so
 late WinRT runtime callbacks cannot execute unloaded code. See the comment in
 [src/capture.rs](../src/capture.rs).
@@ -77,4 +83,5 @@ Report validation evidence separately in three classes:
 
 - Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
 - Window snapping on multiple monitors, other Windows builds, and elevated windows; physical `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
+- Elevated sessions: verified on Windows 11 build 26200 (UAC approval, `focus`, `type`, `key`, `text` against an administrator Windows Terminal, `stop`). Not verified: a declined prompt, approval with a separate administrator account, and the `Ctrl+Alt+F9` key-state fallback of a non-session command while an elevated window has the foreground.
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.

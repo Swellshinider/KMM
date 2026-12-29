@@ -27,6 +27,8 @@ pub(crate) trait PlatformBackend {
     ) -> Result<WindowState, String>;
     /// Every control of the window, unfiltered; read-only.
     fn ui_elements(&self, id: &str, cancel: &CancelFlag) -> Result<Vec<UiElement>, String>;
+    /// Raw buffer text of each visible pane of a terminal window; read-only.
+    fn terminal_text(&self, id: &str, cancel: &CancelFlag) -> Result<Vec<String>, String>;
     fn screenshot_app(
         &self,
         id: &str,
@@ -110,6 +112,26 @@ impl PlatformBackend for WindowsBackend {
 
     fn ui_elements(&self, id: &str, cancel: &CancelFlag) -> Result<Vec<UiElement>, String> {
         crate::ui::query(crate::desktop::resolve_window(id)?.hwnd, cancel)
+    }
+
+    fn terminal_text(&self, id: &str, cancel: &CancelFlag) -> Result<Vec<String>, String> {
+        let target = crate::desktop::resolve_window(id)?;
+        let element_class = match target.class() {
+            // Windows Terminal also exposes tab titles as text; only panes are wanted.
+            "CASCADIA_HOSTING_WINDOW_CLASS" => Some("TermControl"),
+            "ConsoleWindowClass" => None,
+            _ => return Err(format!("Window {} is not a terminal", target.id)),
+        };
+        let panes = crate::ui::query_text(target.hwnd, element_class, cancel)?;
+        if panes.is_empty() {
+            let hint = if crate::session::is_elevated() {
+                ""
+            } else {
+                "; for an administrator window, use 'kmm session start'"
+            };
+            return Err(format!("Window {} has no readable text{hint}", target.id));
+        }
+        Ok(panes)
     }
 
     fn screenshot_app(
@@ -207,6 +229,10 @@ impl PlatformBackend for UnsupportedBackend {
 
     fn ui_elements(&self, _id: &str, _cancel: &CancelFlag) -> Result<Vec<UiElement>, String> {
         Err("ui currently requires Windows".into())
+    }
+
+    fn terminal_text(&self, _id: &str, _cancel: &CancelFlag) -> Result<Vec<String>, String> {
+        Err("text currently requires Windows".into())
     }
 
     fn screenshot_app(

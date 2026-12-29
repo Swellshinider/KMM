@@ -4,7 +4,10 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 
 use crate::{
     runner::Target,
-    schema::{CropSpec, ExecutionMode, MAX_WINDOW_EDGE_PX, MouseButton, normalize_app_id},
+    schema::{
+        CropSpec, DEFAULT_TEXT_LINES, ExecutionMode, MAX_TEXT_LINES, MAX_WINDOW_EDGE_PX,
+        MouseButton, normalize_app_id,
+    },
     screenshots::{
         DirSetting, LimitSetting, parse_dir_setting, parse_duration_secs, parse_max_age_setting,
         parse_max_files_setting, parse_max_size_setting, parse_size_bytes,
@@ -29,6 +32,10 @@ pub(crate) struct Cli {
     /// Machine-readable JSON output
     #[arg(long, global = true, conflicts_with = "verbose")]
     pub json: bool,
+
+    /// Run inside an elevated session (id from 'kmm session start'; or set KMM_SESSION)
+    #[arg(long, global = true, value_name = "ID")]
+    pub session: Option<String>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -213,6 +220,12 @@ pub(crate) enum Command {
         op: WindowCommand,
     },
 
+    /// Start or stop a session that runs commands with administrator rights
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+
     /// Capture a PNG screenshot of a window or monitor (reduced to at most 1280 px)
     Screenshot {
         /// Window hex ID to capture (omit when using --monitor)
@@ -257,6 +270,18 @@ pub(crate) enum Command {
         /// Also list plain text
         #[arg(long)]
         all: bool,
+    },
+
+    /// Print the last lines of a terminal window (Windows Terminal or classic console)
+    Text {
+        /// Window hex ID (from 'kmm apps')
+        #[arg(value_parser = normalize_app_id)]
+        app_id: String,
+
+        /// Lines to print from the end of each pane (1-1000)
+        #[arg(long, default_value_t = DEFAULT_TEXT_LINES,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_TEXT_LINES)))]
+        lines: u32,
     },
 
     /// Clean KMM-managed screenshots (default: remove all managed screenshots)
@@ -493,6 +518,27 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum SessionCommand {
+    /// Ask for administrator approval once (UAC) and print the session id
+    Start {
+        /// Start the helper without elevation (tests)
+        #[arg(long, hide = true)]
+        no_elevate: bool,
+    },
+
+    /// End the session given by --session or KMM_SESSION
+    Stop,
+
+    /// The elevated helper itself; started by 'session start'
+    #[command(hide = true)]
+    Serve {
+        tag: String,
+        client_pid: u32,
+        sid: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum WindowCommand {
     /// Minimize the window
     Minimize,
@@ -594,7 +640,8 @@ impl Command {
 const ROOT_HELP: &str = "\
 Coordinates are pixels of the target's default screenshot; if a screenshot line ends with --app/--monitor and --map, pass those flags with them.
 To find a control, try 'kmm ui <app_id> --find <text>' first: it prints Role|Name|At, and At works in 'kmm click <At> --app <app_id>'. If nothing useful is listed, take a screenshot.
-Batch multi-step work in one call with 'kmm run -' (JSON on stdin; see 'kmm run --help').";
+Batch multi-step work in one call with 'kmm run -' (JSON on stdin; see 'kmm run --help').
+To read a terminal's output use 'kmm text <app_id>'. Administrator windows need a session: 'kmm session start' (one UAC prompt), then add --session <id> to each command.";
 
 const RUN_JSON_HELP: &str = "\
 JSON schema example:
@@ -617,7 +664,7 @@ Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
 Coordinates: pixels of the target's default screenshot; for a cropped or resized one, set its printed target and map on the block: \"app\":\"1a04f2\",\"map\":\"800x600:800x600+400,200\"
 Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune; options \"crop\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300}, \"max_size\":800, \"full\":true
 Window ops: minimize, maximize, restore, resize (\"size\":[w,h]), snap (\"slot\":left|right|top-left|top-right|bottom-left|bottom-right), unsnap
-Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot, ui (lists controls; optional \"find\", \"all\":true)";
+Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot, ui (lists controls; optional \"find\", \"all\":true), text (terminal output; optional \"lines\")";
 
 #[cfg(test)]
 mod tests {

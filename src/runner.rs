@@ -7,10 +7,10 @@ use crate::{
     backend::PlatformBackend,
     cancel::{CancelFlag, sleep_cancellable},
     input::{Desktop, InputEngine, parse_key_combo},
-    output::{screenshot_line, ui_table},
+    output::{screenshot_line, text_block, ui_table},
     schema::{
-        ActionSpec, AutomationFile, ExecutionMode, MAX_DELAY_MS, MAX_WAIT_MS, MouseButton,
-        normalize_app_id,
+        ActionSpec, AutomationFile, DEFAULT_TEXT_LINES, ExecutionMode, MAX_DELAY_MS, MAX_WAIT_MS,
+        MouseButton, normalize_app_id,
     },
     screenshots::{app_slug, monitor_slug, prepare_output, prune_after_capture},
     typing::DEFAULT_HUMAN_CHAR_DELAY_MS,
@@ -701,6 +701,14 @@ impl<M: Desktop, B: PlatformBackend> Runner<M, B> {
                 let table = ui_table(&listing);
                 let verbose = format!("ui app:{id}\n{table}\n{} listed", listing.items.len());
                 Ok((table, verbose))
+            }
+            ActionSpec::Text { value, lines } => {
+                let id = normalize_app_id(value)?;
+                let lines = lines.unwrap_or(DEFAULT_TEXT_LINES);
+                let panes = ui::read_text(&self.backend, &id, lines, cancel)?;
+                let text = text_block(&panes);
+                let verbose = format!("text app:{id} (panes={})\n{text}", panes.len());
+                Ok((text, verbose))
             }
         }
     }

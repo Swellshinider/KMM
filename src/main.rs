@@ -14,6 +14,8 @@ mod runner;
 mod schema;
 mod screenshots;
 #[cfg(windows)]
+mod session;
+#[cfg(windows)]
 mod system_mouse;
 mod typing;
 mod ui;
@@ -29,7 +31,7 @@ use clap::Parser;
 
 use crate::{
     cancel::CancelFlag,
-    cli::{Cli, Command, ConfigCommand},
+    cli::{Cli, Command, ConfigCommand, SessionCommand},
     input::{InputEngine, system_mouse},
     output::OutputMode,
     runner::{RunError, Runner, Target},
@@ -61,6 +63,25 @@ fn main() -> ExitCode {
 
     #[cfg(windows)]
     let _ctrl_guard = native::ConsoleCtrlGuard::install(cancel.clone());
+
+    #[cfg(windows)]
+    match session::forward(&cli, &cancel) {
+        Ok(Some(code)) => return ExitCode::from(code),
+        Ok(None) => {}
+        Err(message) => {
+            eprintln!("ERR: {message}");
+            return ExitCode::from(if cancel.is_cancelled() {
+                EXIT_CANCELLED
+            } else {
+                EXIT_ERR
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    if cli.session.is_some() {
+        eprintln!("ERR: Sessions require Windows");
+        return ExitCode::from(EXIT_ERR);
+    }
 
     match dispatch(cli.command, mode, &cancel) {
         Ok(text) => {
@@ -108,11 +129,15 @@ fn make_runner(cancel: &CancelFlag) -> Result<DefaultRunner, RunError> {
 
 #[cfg(windows)]
 fn start_emergency_hotkey(cancel: &CancelFlag) -> Option<native::HotkeyGuard> {
+    // Inside a session the helper owns the emergency stop and interrupts this process.
+    if session::in_session() {
+        return None;
+    }
     match native::HotkeyGuard::start(cancel.clone()) {
         Ok(guard) => Some(guard),
         Err(err) => {
-            // Do not fail a short CLI command if another KMM/tool holds the hotkey,
-            // but warn on stderr so the user knows Ctrl+Alt+F9 is unavailable.
+            // Do not fail a short CLI command, but warn on stderr so the user knows
+            // Ctrl+Alt+F9 is unavailable.
             eprintln!("WARN: {err}");
             None
         }
@@ -300,6 +325,66 @@ fn dispatch(command: Command, mode: OutputMode, cancel: &CancelFlag) -> Result<S
                 eprintln!("WARN: {} more, use --find", listing.more);
             }
             serde_json::to_string(&listing.items).map_err(|e| plain_err(e.to_string(), cancel))
+        }
+
+        Command::Session { action } => {
+            #[cfg(windows)]
+            {
+                match action {
+                    SessionCommand::Start { no_elevate } => {
+                        let id = session::start(!no_elevate, cancel)
+                            .map_err(|e| plain_err(e, cancel))?;
+                        Ok(match mode {
+                            OutputMode::Json => serde_json::json!({ "session": id }).to_string(),
+                            _ => format!("OK session {id}"),
+                        })
+                    }
+                    SessionCommand::Stop => Err(plain_err(
+                        "No session id: pass --session <id> or set KMM_SESSION".into(),
+                        cancel,
+                    )),
+                    SessionCommand::Serve {
+                        tag,
+                        client_pid,
+                        sid,
+                    } => {
+                        session::serve(&tag, client_pid, &sid, cancel)
+                            .map_err(|e| plain_err(e, cancel))?;
+                        Ok(String::new())
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                match action {
+                    SessionCommand::Start { no_elevate } => {
+                        let _ = no_elevate;
+                    }
+                    SessionCommand::Serve {
+                        tag,
+                        client_pid,
+                        sid,
+                    } => {
+                        let _ = (tag, client_pid, sid);
+                    }
+                    SessionCommand::Stop => {}
+                }
+                Err(plain_err("Sessions require Windows".into(), cancel))
+            }
+        }
+
+        Command::Text { app_id, lines } => {
+            let panes = ui::read_text(&NativeBackend, &app_id, lines, cancel)
+                .map_err(|e| plain_err(e, cancel))?;
+            Ok(match mode {
+                OutputMode::Compact => output::text_block(&panes),
+                OutputMode::Verbose => format!(
+                    "text app:{app_id} (panes={})\n{}",
+                    panes.len(),
+                    output::text_block(&panes)
+                ),
+                OutputMode::Json => serde_json::json!({ "id": app_id, "panes": panes }).to_string(),
+            })
         }
 
         Command::Clean {

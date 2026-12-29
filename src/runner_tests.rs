@@ -78,6 +78,10 @@ impl FakeBackend {
 }
 
 impl PlatformBackend for FakeBackend {
+    fn terminal_text(&self, id: &str, _cancel: &CancelFlag) -> Result<Vec<String>, String> {
+        Ok(vec![format!("PS> echo {id}   \r\n{id}\r\n\r\n")])
+    }
+
     fn resolve_monitor(&self, id: u32) -> Result<ResolvedRect, String> {
         self.monitors
             .get(&id)
@@ -844,4 +848,18 @@ fn screenshot_action_normalizes_hex_app_id_and_validates_target_before_capture()
         )
         .unwrap_err();
     assert!(err.message.contains("Window deadbeef not found"));
+}
+
+#[test]
+fn text_action_reports_the_pane_tail_and_appears_in_batch_output() {
+    let (mut runner, _) = setup();
+    let json = r#"{ "automations": [{ "actions": [
+        { "type": "text", "value": "0x1A04F2", "lines": 1 },
+        { "type": "text", "value": "1a04f2" }
+    ] }] }"#;
+    let summary = run_json(&mut runner, &Target::DefaultPrimary, json).unwrap();
+    assert_eq!(
+        crate::output::format_run(&summary, crate::output::OutputMode::Compact).unwrap(),
+        "1a04f2\nPS> echo 1a04f2\n1a04f2\nOK 2/2 actions"
+    );
 }

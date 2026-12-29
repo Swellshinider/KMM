@@ -1,5 +1,6 @@
-//! Reads a window's controls as text through Windows UI Automation. Read-only: nothing is
-//! invoked, focused, or set, and only element names are requested, never field values.
+//! Reads windows as text through Windows UI Automation. Read-only: nothing is invoked,
+//! focused, or set. `kmm ui` requests element names only, never field values; `kmm text`
+//! reads the buffer of terminal windows and nothing else.
 
 use serde::Serialize;
 
@@ -104,6 +105,40 @@ fn list(elements: &[UiElement], window: &ResolvedRect, find: Option<&str>, all: 
     UiListing { items, more }
 }
 
+/// Last `lines` lines of a terminal buffer, without column padding or trailing blank rows.
+fn tail(raw: &str, lines: usize) -> String {
+    let rows: Vec<String> = raw
+        .lines()
+        .map(|row| {
+            let row: String = row
+                .chars()
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .collect();
+            row.trim_end().to_string()
+        })
+        .collect();
+    let end = rows
+        .iter()
+        .rposition(|row| !row.is_empty())
+        .map_or(0, |i| i + 1);
+    rows[end.saturating_sub(lines)..end].join("\n")
+}
+
+/// The last `lines` lines of each visible pane of terminal window `id`.
+pub(crate) fn read_text(
+    backend: &impl PlatformBackend,
+    id: &str,
+    lines: u32,
+    cancel: &CancelFlag,
+) -> Result<Vec<String>, String> {
+    Ok(backend
+        .terminal_text(id, cancel)?
+        .iter()
+        .map(|raw| tail(raw, lines as usize))
+        .collect())
+}
+
 /// Lists the controls of window `id` whose name contains `find`; `all` adds plain text.
 pub(crate) fn read(
     backend: &impl PlatformBackend,
@@ -132,6 +167,59 @@ pub(crate) fn query(hwnd: usize, cancel: &CancelFlag) -> Result<Vec<UiElement>, 
         let _apartment = crate::capture::Apartment::new()?;
         query_tree(hwnd).map_err(|e| format!("Cannot read the window's controls: {e}"))
     })
+}
+
+/// Text of every UI Automation text element of the window, limited to `element_class` if given.
+#[cfg(windows)]
+pub(crate) fn query_text(
+    hwnd: usize,
+    element_class: Option<&'static str>,
+    cancel: &CancelFlag,
+) -> Result<Vec<String>, String> {
+    with_deadline(QUERY_TIMEOUT, cancel, move || {
+        crate::input::use_physical_pixels()?;
+        let _apartment = crate::capture::Apartment::new()?;
+        text_tree(hwnd, element_class).map_err(|e| format!("Cannot read the window's text: {e}"))
+    })
+}
+
+#[cfg(windows)]
+fn text_tree(hwnd: usize, element_class: Option<&str>) -> windows::core::Result<Vec<String>> {
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationTextPattern, TreeScope_Subtree,
+            UIA_TextPatternId,
+        },
+    };
+
+    // SAFETY: COM is initialized on this thread for longer than these local interfaces live, and
+    // UI Automation validates the borrowed window handle.
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let found = automation
+            .ElementFromHandle(HWND(hwnd as *mut _))?
+            .FindAll(TreeScope_Subtree, &automation.CreateTrueCondition()?)?;
+        let mut panes = Vec::new();
+        for index in 0..found.Length()? {
+            let element = found.GetElement(index)?;
+            if let Some(class) = element_class
+                && element.CurrentClassName()? != class
+            {
+                continue;
+            }
+            // Most elements have no text pattern; that is not an error.
+            let Ok(pattern) =
+                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            else {
+                continue;
+            };
+            panes.push(pattern.DocumentRange()?.GetText(-1)?.to_string());
+        }
+        Ok(panes)
+    }
 }
 
 #[cfg(windows)]
@@ -314,6 +402,15 @@ mod tests {
         }
         let none = list(&elements, &window(800, 600), Some("missing"), false);
         assert!(none.items.is_empty());
+    }
+
+    #[test]
+    fn tail_keeps_the_last_rows_without_padding() {
+        let raw = "one   \r\ntwo\ta\u{1b}   \r\n\r\nPS>   \r\n      \r\n\r\n";
+        assert_eq!(tail(raw, 50), "one\ntwo a\n\nPS>");
+        assert_eq!(tail(raw, 2), "\nPS>");
+        assert_eq!(tail("  \n \n", 5), "");
+        assert_eq!(tail("", 5), "");
     }
 
     #[cfg(windows)]
