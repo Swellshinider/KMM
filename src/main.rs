@@ -63,6 +63,8 @@ fn main() -> ExitCode {
 
     #[cfg(windows)]
     let _ctrl_guard = native::ConsoleCtrlGuard::install(cancel.clone());
+    #[cfg(windows)]
+    session::watch_helper(&cancel);
 
     #[cfg(windows)]
     match session::forward(&cli, &cancel) {
@@ -134,7 +136,14 @@ fn start_emergency_hotkey(cancel: &CancelFlag) -> Option<native::HotkeyGuard> {
         return None;
     }
     match native::HotkeyGuard::start(cancel.clone()) {
-        Ok(guard) => Some(guard),
+        Ok(guard) => {
+            if !guard.registered {
+                eprintln!(
+                    "WARN: Ctrl+Alt+F9 is held by another process (such as a kmm session); watching the keys instead, which fails while an administrator window has focus"
+                );
+            }
+            Some(guard)
+        }
         Err(err) => {
             // Do not fail a short CLI command, but warn on stderr so the user knows
             // Ctrl+Alt+F9 is unavailable.

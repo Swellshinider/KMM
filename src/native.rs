@@ -84,6 +84,8 @@ impl Drop for ConsoleCtrlGuard {
 /// Registers global `Ctrl+Alt+F9` emergency stop on a dedicated thread. Only one process can
 /// register it (a session holds it for its whole life), so the others watch the key state.
 pub(crate) struct HotkeyGuard {
+    /// False when another process holds the hotkey and only the key state is watched.
+    pub(crate) registered: bool,
     stop: CancelFlag,
     thread: Option<JoinHandle<()>>,
 }
@@ -106,7 +108,7 @@ impl HotkeyGuard {
                         u32::from(VK_F9),
                     )
                 } != 0;
-                let _ = ready.send(());
+                let _ = ready.send(registered);
                 let trigger = || {
                     shutdown.cancel();
                     eprintln!("ERR: Emergency stop (Ctrl+Alt+F9) triggered.");
@@ -143,11 +145,12 @@ impl HotkeyGuard {
                 }
             })
             .map_err(|error| format!("Cannot start emergency stop: {error}"))?;
-        if response.recv().is_err() {
+        let Ok(registered) = response.recv() else {
             let _ = thread.join();
             return Err("Emergency-stop thread failed during startup".into());
-        }
+        };
         Ok(Self {
+            registered,
             stop,
             thread: Some(thread),
         })

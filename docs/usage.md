@@ -226,14 +226,16 @@ Unknown JSON fields are rejected before any action runs.
 Windows does not let a normal process type into, or read, a window that runs as administrator. A session asks for approval once and then runs commands with administrator rights (Windows only).
 
 ```sh
-kmm session start                   # UAC prompt, then: OK session 1f2e3d4c5b6a7988.9a0b...
+kmm session start                   # UAC prompt, then: OK session 1f2e3d4c5b6a7988.4312.9a0b...
 kmm --session <id> apps             # any command; or set KMM_SESSION=<id>
 kmm --session <id> run -            # JSON on stdin, as usual
 kmm --session <id> session stop
 ```
 
 - `session start` prints an id after you approve the prompt; if you decline, nothing starts. It is not retried.
-- A command runs elevated only when it gets `--session` or `KMM_SESSION` (the flag wins). KMM never looks for a running session on its own, and a dead id is an error, never a silent non-elevated run.
+- A command runs elevated only when it gets `--session` or `KMM_SESSION` (the flag wins). KMM never looks for a running session on its own. A dead id is an error, never a silent non-elevated run, and so is an empty `--session` value; an empty `KMM_SESSION` counts as unset.
+- An elevated process usually does not see mapped network drives; run session commands from a local folder.
+- Stop the session before rebuilding or updating `kmm`: its executable is locked while the session is open.
 - Every command behaves as usual. The working directory, `KMM_*` variables, and `run -` input come from the caller. Commands run one at a time.
 - A minimized **kmm session** window shows that a session is open. The session ends on `session stop`, when that window is closed, on `Ctrl+Alt+F9`, or after 30 minutes without a command.
 - `Ctrl+C`, or killing the calling `kmm`, stops its command and keeps the session.
@@ -244,4 +246,4 @@ kmm --session <id> session stop
 - Press `Ctrl+C` in the terminal or `Ctrl+Alt+F9` globally on Windows to abort any running movement, hold, drag, typing, or batch run immediately.
 - Held mouse buttons and modifier keys are released defensively before exiting with code `130`.
 - Closing the terminal that runs `kmm` cancels the same way.
-- With a session open, `Ctrl+Alt+F9` also ends the session, whether or not it is running a command.
+- With a session open, `Ctrl+Alt+F9` also ends the session, whether or not it is running a command. The session holds the hotkey, so other `kmm` commands watch the keys instead and print a `WARN`; that watch does not work while an administrator window has focus.

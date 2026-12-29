@@ -450,7 +450,48 @@ fn session_runs_commands_in_its_helper_until_stopped() {
         .unwrap();
     assert!(text(&config.stdout).contains("mine|env"), "{config:?}");
 
-    let wrong = format!("{}.0000", session.0.split_once('.').unwrap().0);
+    // The executable the helper runs cannot be swapped while the session is open.
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_kmm"));
+    let moved = exe.with_extension("moved");
+    let renamed = fs::rename(&exe, &moved);
+    if renamed.is_ok() {
+        fs::rename(&moved, &exe).unwrap();
+    }
+    assert!(renamed.is_err(), "kmm.exe was renamed during a session");
+
+    let (tag, rest) = session.0.split_once('.').unwrap();
+    let (pid, _) = rest.split_once('.').unwrap();
+    let empty = kmm().args(["--session", "", "wait", "1"]).output().unwrap();
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(text(&empty.stderr).contains("--session needs an id"));
+    let other_helper = format!("{tag}.1.0000");
+    let stranger = kmm()
+        .args(["--session", &other_helper, "wait", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        text(&stranger.stderr).contains("No kmm session"),
+        "{stranger:?}"
+    );
+
+    // A process without the secret that connects and stays silent delays others only briefly.
+    let silent = loop {
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!(r"\\.\pipe\kmm-{tag}"));
+        match opened {
+            Ok(pipe) => break pipe,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let started = Instant::now();
+    let unblocked = session.kmm().args(["wait", "1"]).output().unwrap();
+    assert_eq!(text(&unblocked.stdout), "OK waited 1ms");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    drop(silent);
+
+    let wrong = format!("{tag}.{pid}.0000");
     let refused = kmm()
         .args(["--session", &wrong, "wait", "1"])
         .output()

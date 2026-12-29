@@ -2,19 +2,21 @@
 //! whoever holds its id. Each request runs as a child `kmm` process, so every command behaves
 //! as it does outside a session.
 //!
-//! The id is `<tag>.<secret>`. Only the tag is part of the pipe name (pipe names can be listed);
-//! the helper generates the secret and hands it to the process that started it, so it is never on
-//! the helper's command line.
+//! The id is `<tag>.<helper pid>.<secret>`. Only the tag is part of the pipe name (pipe names can
+//! be listed); the helper generates the secret and hands it to the process that started it, so it
+//! is never on the helper's command line. The pid lets a client refuse a pipe that another
+//! process created under the same name after the session ended.
 
 use std::{
     env,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::windows::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
         process::CommandExt,
     },
+    path::Path,
     process::{Command, Stdio},
     ptr,
     sync::{Arc, Mutex, PoisonError, mpsc},
@@ -38,7 +40,7 @@ use windows_sys::Win32::{
         TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
     },
     Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
     },
     System::{
         Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, SetConsoleTitleW},
@@ -48,8 +50,8 @@ use windows_sys::Win32::{
             PeekNamedPipe,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, GetCurrentProcess, GetProcessId, OpenProcessToken,
-            WaitForSingleObject,
+            CREATE_NEW_PROCESS_GROUP, GetCurrentProcess, GetProcessId, INFINITE, OpenProcess,
+            OpenProcessToken, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
     },
     UI::{
@@ -65,10 +67,15 @@ use crate::{
 };
 
 const ID_ENV: &str = "KMM_SESSION";
-/// Set on the children of a session: they run locally and leave the emergency stop to the helper.
+/// Set on the children of a session to the helper's pid: they run locally, leave the emergency
+/// stop to the helper, and cancel if it dies.
 const CHILD_ENV: &str = "KMM_SESSION_CHILD";
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(30);
+/// A client sends its request as soon as it connects; a silent one must not block the others.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+/// How long a reply may take to be picked up before the client is dropped.
+const REPLY_LIMIT: Duration = Duration::from_secs(2);
 const MAX_FRAME: u32 = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +109,33 @@ pub(crate) fn in_session() -> bool {
     env::var_os(CHILD_ENV).is_some()
 }
 
+/// In a session child, cancels when the helper dies: nobody else could interrupt the command then.
+pub(crate) fn watch_helper(cancel: &CancelFlag) {
+    let Some(pid) = env::var(CHILD_ENV).ok().and_then(|pid| pid.parse().ok()) else {
+        return;
+    };
+    // SAFETY: only asks to wait for the process; the handle lives as long as this process.
+    let helper = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if helper.is_null() {
+        cancel.cancel();
+        return;
+    }
+    let (helper, cancel) = (helper as usize, cancel.clone());
+    thread::spawn(move || {
+        // SAFETY: the handle opened above is never closed.
+        unsafe { WaitForSingleObject(helper as HANDLE, INFINITE) };
+        cancel.cancel();
+    });
+}
+
+/// `<tag>.<helper pid>.<secret>`.
+fn parse_id(id: &str) -> Option<(&str, u32, &str)> {
+    let (tag, rest) = id.split_once('.')?;
+    let (pid, secret) = rest.split_once('.')?;
+    let pid = pid.parse().ok()?;
+    is_tag(tag).then_some((tag, pid, secret))
+}
+
 /// Sends the command to the session named by `--session` or `KMM_SESSION` and returns its exit
 /// code; `None` means the command runs in this process.
 pub(crate) fn forward(cli: &Cli, cancel: &CancelFlag) -> Result<Option<u8>, String> {
@@ -112,8 +146,12 @@ pub(crate) fn forward(cli: &Cli, cancel: &CancelFlag) -> Result<Option<u8>, Stri
             false => Ok(None),
         };
     }
-    let flag = cli.session.clone().filter(|id| !id.is_empty());
-    let Some(id) = flag.or_else(|| env::var(ID_ENV).ok().filter(|id| !id.is_empty())) else {
+    // An empty flag is usually an unset shell variable; running locally would not be expected.
+    if cli.session.as_deref() == Some("") {
+        return Err("--session needs an id (is the variable you passed empty?)".into());
+    }
+    let env_id = || env::var(ID_ENV).ok().filter(|id| !id.is_empty());
+    let Some(id) = cli.session.clone().or_else(env_id) else {
         return Ok(None);
     };
     let stop = matches!(
@@ -125,10 +163,8 @@ pub(crate) fn forward(cli: &Cli, cancel: &CancelFlag) -> Result<Option<u8>, Stri
     if session_command && !stop {
         return Ok(None);
     }
-    let (tag, secret) = id
-        .split_once('.')
-        .filter(|(tag, _)| is_tag(tag))
-        .ok_or("Invalid session id; copy the one 'kmm session start' printed")?;
+    let (tag, helper, secret) =
+        parse_id(&id).ok_or("Invalid session id; copy the one 'kmm session start' printed")?;
     let stdin = match &cli.command {
         KmmCommand::Run { file, .. } if file == "-" => {
             Some(crate::read_automation_input(file, cancel)?)
@@ -156,7 +192,7 @@ pub(crate) fn forward(cli: &Cli, cancel: &CancelFlag) -> Result<Option<u8>, Stri
         env,
         stdin,
     };
-    let response = exchange(tag, request, cancel)?;
+    let response = exchange(tag, helper, request, cancel)?;
     print!("{}", response.stdout);
     eprint!("{}", response.stderr);
     Ok(Some(response.code))
@@ -183,15 +219,19 @@ pub(crate) fn start(elevate: bool, cancel: &CancelFlag) -> Result<String, String
             Err(_) => sleep_cancellable(Duration::from_millis(30), cancel)?,
         }
     };
-    let mut server = 0;
-    // SAFETY: a live pipe handle and a valid output pointer.
-    let known = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) };
-    if known == 0 || server != helper.id() {
+    if !served_by(&pipe, helper.id()) {
         return Err("Another process owns the session pipe; no session was started".into());
     }
     let secret: String =
         read_frame(&mut pipe).map_err(|e| format!("Session handshake failed: {e}"))?;
-    Ok(format!("{tag}.{secret}"))
+    Ok(format!("{tag}.{}.{secret}", helper.id()))
+}
+
+fn served_by(pipe: &File, pid: u32) -> bool {
+    let mut server = 0;
+    // SAFETY: a live pipe handle and a valid output pointer.
+    let known = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) };
+    known != 0 && server == pid
 }
 
 /// Body of the hidden `session serve` command, run in the helper's own console.
@@ -201,6 +241,16 @@ pub(crate) fn serve(
     sid: &str,
     cancel: &CancelFlag,
 ) -> Result<(), String> {
+    // Every request runs this file with administrator rights. Keep it open without write or
+    // delete sharing, so it cannot be replaced or renamed away while the session lasts.
+    let exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("Cannot locate kmm: {e}"))?;
+    let _exe_lock = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&exe)
+        .map_err(|e| format!("Cannot lock the kmm executable: {e}"))?;
     let pipe = create_pipe(tag, sid)?;
     let secret = random_hex(16)?;
     // SAFETY: NUL-terminated title.
@@ -214,7 +264,7 @@ pub(crate) fn serve(
     let activity = Arc::new(Mutex::new((Instant::now(), HANDSHAKE_LIMIT)));
     let worker = {
         let (activity, cancel) = (activity.clone(), cancel.clone());
-        thread::spawn(move || accept_loop(pipe, client_pid, &secret, &activity, &cancel))
+        thread::spawn(move || accept_loop(pipe, client_pid, &secret, &exe, &activity, &cancel))
     };
     loop {
         thread::sleep(Duration::from_millis(50));
@@ -233,9 +283,10 @@ pub(crate) fn serve(
 }
 
 fn accept_loop(
-    mut pipe: File,
+    pipe: File,
     client_pid: u32,
-    secret: &String,
+    secret: &str,
+    exe: &Path,
     activity: &Mutex<(Instant, Duration)>,
     cancel: &CancelFlag,
 ) {
@@ -257,32 +308,31 @@ fn accept_loop(
             let mut client = 0;
             // SAFETY: connected pipe and a valid output pointer.
             let known = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) };
-            if known != 0 && client == client_pid && write_frame(&mut pipe, secret).is_ok() {
-                let _ = pipe.sync_all();
+            if known != 0 && client == client_pid {
+                reply(&pipe, &secret);
                 started = true;
                 *lock() = (Instant::now(), IDLE_LIMIT);
             }
-        } else if let Ok(request) = read_frame::<Request>(&mut pipe) {
-            let mut activity = lock();
-            let authorized = request.secret == *secret;
-            let response = if !authorized {
-                Response::error("Unknown session id")
-            } else if request.stop {
-                Response {
-                    code: 0,
-                    stdout: "OK session stopped\n".into(),
-                    stderr: String::new(),
-                }
+        } else if let Ok(request) = read_frame::<Request>(&mut Timed::new(&pipe, REQUEST_LIMIT)) {
+            // Checked before the lock: a caller without the secret must not be able to hold
+            // off the emergency stop or the idle limit.
+            if request.secret != secret {
+                reply(&pipe, &Response::error("Unknown session id"));
             } else {
-                run_child(&request, &pipe, cancel).unwrap_or_else(|e| Response::error(&e))
-            };
-            // The client may be gone already; there is nobody left to tell.
-            let _ = write_frame(&mut pipe, &response).and_then(|()| pipe.sync_all());
-            if authorized {
-                *activity = (Instant::now(), IDLE_LIMIT);
-                if request.stop {
+                let mut activity = lock();
+                let response = if request.stop {
+                    // Before the reply, so a queued request cannot start afterwards.
                     cancel.cancel();
-                }
+                    Response {
+                        code: 0,
+                        stdout: "OK session stopped\n".into(),
+                        stderr: String::new(),
+                    }
+                } else {
+                    run_child(&request, exe, &pipe, cancel).unwrap_or_else(|e| Response::error(&e))
+                };
+                reply(&pipe, &response);
+                *activity = (Instant::now(), IDLE_LIMIT);
             }
         }
         // SAFETY: same handle; readies it for the next client.
@@ -290,10 +340,57 @@ fn accept_loop(
     }
 }
 
+/// Writes a small reply and waits briefly for the client to take it and leave. Not
+/// `FlushFileBuffers`, which would wait forever for a client that never reads.
+fn reply(mut pipe: &File, value: &impl Serialize) {
+    if write_frame(&mut pipe, value).is_err() {
+        return; // The client is gone; there is nobody left to tell.
+    }
+    let deadline = Instant::now() + REPLY_LIMIT;
+    while !client_gone(pipe) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Reads from a connected pipe until a deadline, so a silent client cannot hold the helper.
+struct Timed<'a> {
+    pipe: &'a File,
+    deadline: Instant,
+}
+
+impl<'a> Timed<'a> {
+    fn new(pipe: &'a File, limit: Duration) -> Self {
+        Self {
+            pipe,
+            deadline: Instant::now() + limit,
+        }
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let ready = available(self.pipe)? as usize;
+            if ready > 0 {
+                let length = buffer.len().min(ready);
+                return self.pipe.read(&mut buffer[..length]);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// Runs one command in a child `kmm`. A client that goes away, or the emergency stop, is passed
 /// on as `Ctrl+Break`, which makes the child release its keys and buttons; it is never killed.
-fn run_child(request: &Request, pipe: &File, cancel: &CancelFlag) -> Result<Response, String> {
-    let exe = env::current_exe().map_err(|e| format!("Cannot locate kmm: {e}"))?;
+fn run_child(
+    request: &Request,
+    exe: &Path,
+    pipe: &File,
+    cancel: &CancelFlag,
+) -> Result<Response, String> {
     let mut command = Command::new(exe);
     command
         .args(&request.args)
@@ -313,7 +410,7 @@ fn run_child(request: &Request, pipe: &File, cancel: &CancelFlag) -> Result<Resp
                 .filter(|(key, _)| is_forwarded_env(key))
                 .map(|(key, value)| (key, value)),
         )
-        .env(CHILD_ENV, "1")
+        .env(CHILD_ENV, std::process::id().to_string())
         .stdin(if request.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -323,6 +420,14 @@ fn run_child(request: &Request, pipe: &File, cancel: &CancelFlag) -> Result<Resp
         .stderr(Stdio::piped())
         // Shares this console, so Ctrl+Break can reach it and nothing else.
         .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    // A stop, or a client that left, since the request arrived: send no input at all.
+    if cancel.is_cancelled() || client_gone(pipe) {
+        return Ok(Response {
+            code: 130,
+            stdout: String::new(),
+            stderr: "ERR: The session has ended\n".into(),
+        });
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot run the command: {e}"))?;
@@ -372,18 +477,28 @@ fn run_child(request: &Request, pipe: &File, cancel: &CancelFlag) -> Result<Resp
     Ok(response)
 }
 
-fn client_gone(pipe: &File) -> bool {
-    // SAFETY: a peek with no buffers only reports whether the pipe is still connected.
-    unsafe {
+/// Bytes waiting to be read; an error once the other end has left.
+fn available(pipe: &File) -> io::Result<u32> {
+    let mut waiting = 0;
+    // SAFETY: a peek with no buffer only writes the byte count.
+    let peeked = unsafe {
         PeekNamedPipe(
             pipe.as_raw_handle(),
             ptr::null_mut(),
             0,
             ptr::null_mut(),
+            &mut waiting,
             ptr::null_mut(),
-            ptr::null_mut(),
-        ) == 0
+        )
+    };
+    if peeked == 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(waiting)
+}
+
+fn client_gone(pipe: &File) -> bool {
+    available(pipe).is_err()
 }
 
 /// Removes `--session <id>` / `--session=<id>`; everything after `--` is literal text.
@@ -438,7 +553,7 @@ fn create_pipe(tag: &str, sid: &str) -> Result<File, String> {
     if !is_tag(tag) || !valid_sid {
         return Err("Invalid session arguments".into());
     }
-    let sddl = wide(&format!("D:P(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)"));
+    let sddl = wide(&format!("D:P(A;;GRGW;;;{sid})S:(ML;;NWNR;;;ME)"));
     let mut descriptor = ptr::null_mut();
     // SAFETY: NUL-terminated SDDL; the descriptor is freed below.
     if unsafe {
@@ -483,7 +598,13 @@ fn create_pipe(tag: &str, sid: &str) -> Result<File, String> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-fn exchange(tag: &str, request: Request, cancel: &CancelFlag) -> Result<Response, String> {
+fn exchange(
+    tag: &str,
+    helper: u32,
+    request: Request,
+    cancel: &CancelFlag,
+) -> Result<Response, String> {
+    const ENDED: &str = "No kmm session with this id (it may have ended); run 'kmm session start'";
     let mut pipe = loop {
         match open_pipe(tag) {
             Ok(pipe) => break pipe,
@@ -491,15 +612,14 @@ fn exchange(tag: &str, request: Request, cancel: &CancelFlag) -> Result<Response
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 sleep_cancellable(Duration::from_millis(30), cancel)?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(
-                    "No kmm session with this id (it may have ended); run 'kmm session start'"
-                        .into(),
-                );
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ENDED.into()),
             Err(e) => return Err(format!("Cannot open the kmm session: {e}")),
         }
     };
+    // The name of an ended session may have been taken over: send nothing to a stranger.
+    if !served_by(&pipe, helper) {
+        return Err(ENDED.into());
+    }
     // On a helper thread so Ctrl+C can abandon the wait; exiting closes the pipe, which tells
     // the helper to stop the command.
     let (tx, rx) = mpsc::channel();
@@ -684,6 +804,14 @@ mod tests {
             "type -- --session foo"
         );
         assert_eq!(strip(&["apps", "--session"]), "apps");
+    }
+
+    #[test]
+    fn session_ids_have_a_tag_a_pid_and_a_secret() {
+        assert_eq!(parse_id("1a2b.42.ffee"), Some(("1a2b", 42, "ffee")));
+        for bad in ["1a2b.ffee", "1a2b.x.ffee", "..\\x.1.ff", ".1.ff", "1a2b"] {
+            assert_eq!(parse_id(bad), None, "{bad}");
+        }
     }
 
     #[test]

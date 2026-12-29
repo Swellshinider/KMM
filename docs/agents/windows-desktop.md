@@ -28,9 +28,11 @@
 
 ## Elevated Sessions
 
-- `session start` runs `kmm session serve <tag> <client pid> <user SID>` with `ShellExecuteExW` (`runas`, minimized). The pipe `\\.\pipe\kmm-<tag>` has one instance, rejects remote clients, grants only that SID, and carries a medium integrity label so the non-elevated caller can open it.
-- `start` checks that the pipe server is the process it launched; the helper checks that the first client is `start`, then hands it a secret from the system's random generator. Every request carries the secret; only the tag is visible in the pipe name.
-- The helper runs each request as a child `kmm` in its own process group on the helper's console, and interrupts it with `Ctrl+Break` when the client disconnects or the session ends. It owns `Ctrl+Alt+F9`; children do not register it.
+- `session start` runs `kmm session serve <tag> <client pid> <user SID>` with `ShellExecuteExW` (`runas`, minimized). The pipe `\\.\pipe\kmm-<tag>` has one instance, rejects remote clients, grants only that SID, and carries a medium integrity label (no read or write up) so the non-elevated caller can open it.
+- `start` checks that the pipe server is the process it launched; the helper checks that the first client is `start`, then hands it a secret from the system's random generator. Every request carries the secret; only the tag is visible in the pipe name. The id also holds the helper's pid, and a client sends nothing to a pipe served by another process.
+- A silent client is dropped after 5 seconds, a wrong secret is answered without the request lock, and replies are not flushed, so a caller without the secret cannot hold off the emergency stop or the idle limit.
+- The helper keeps its executable open with read sharing only, and runs that path. `build.rs` sets `/DEPENDENTLOADFLAG:0x800` so imports resolve from System32.
+- The helper runs each request as a child `kmm` in its own process group on the helper's console, and interrupts it with `Ctrl+Break` when the client disconnects or the session ends. It owns `Ctrl+Alt+F9`; children do not register it, and cancel by themselves if the helper dies.
 - Closing the session window releases held input and ends the process within about 4 seconds.
 
 ## Screenshots
