@@ -144,6 +144,19 @@ fn failed_run_reports_completed_steps_on_stdout_before_the_error() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(windows)] // window management requires Windows
+#[test]
+fn closing_an_unknown_window_fails_with_an_error_only() {
+    // No window has this id, so nothing on the desktop is asked to close.
+    let out = kmm()
+        .args(["window", "deadbeef", "close"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("ERR:"));
+}
+
 #[test]
 fn run_rejects_invalid_json_from_stdin_and_missing_files_before_dispatch() {
     let missing = kmm()

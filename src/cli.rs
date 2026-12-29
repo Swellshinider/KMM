@@ -214,7 +214,7 @@ pub(crate) enum Command {
         app_id: String,
     },
 
-    /// Minimize, maximize, restore, resize, snap, or unsnap a window by hex ID
+    /// Minimize, maximize, restore, resize, snap, unsnap, or close a window by hex ID
     Window {
         /// Window hex ID (from 'kmm apps')
         #[arg(value_parser = normalize_app_id)]
@@ -567,6 +567,9 @@ pub(crate) enum WindowCommand {
 
     /// Undock a snapped (or maximized) window back to its previous size
     Unsnap,
+
+    /// Ask the window to close, like clicking its X (never forces it)
+    Close,
 }
 
 impl WindowCommand {
@@ -578,6 +581,7 @@ impl WindowCommand {
             Self::Resize { size } => (WindowOp::Resize, Some(*size), None),
             Self::Snap { slot } => (WindowOp::Snap, None, Some(*slot)),
             Self::Unsnap => (WindowOp::Unsnap, None, None),
+            Self::Close => (WindowOp::Close, None, None),
         }
     }
 }
@@ -668,7 +672,7 @@ Modes (on file, block, or action): \"mode\":\"instant\" (default) | \"mode\":\"h
 Targets (on block or action): \"monitor\":1 | \"app\":\"<hex>\" | \"abs\":true
 Coordinates: pixels of the target's default screenshot; for a cropped or resized one, set its printed target and map on the block: \"app\":\"1a04f2\",\"map\":\"800x600:800x600+400,200\"
 Screenshot: omit \"output\" to save in KMM's managed directory with auto-prune; options \"crop\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300}, \"max_size\":800, \"full\":true
-Window ops: minimize, maximize, restore, resize (\"size\":[w,h]), snap (\"slot\":left|right|top-left|top-right|bottom-left|bottom-right), unsnap
+Window ops: minimize, maximize, restore, resize (\"size\":[w,h]), snap (\"slot\":left|right|top-left|top-right|bottom-left|bottom-right), unsnap, close
 Action types: focus, window, move, click, double-click, move-click, hold, drag, scroll-up, scroll-down, type, key, wait, screenshot, ui (lists controls; optional \"find\", \"all\":true), text (terminal output; optional \"lines\")";
 
 #[cfg(test)]
@@ -699,8 +703,13 @@ mod tests {
             window(&["window", "1a", "snap", "top-left"]).1,
             (WindowOp::Snap, None, Some(SnapSlot::TopLeft))
         );
+        assert_eq!(
+            window(&["window", "0x1A", "close"]),
+            ("1a".into(), (WindowOp::Close, None, None))
+        );
         for bad in [
-            &["window", "1a", "resize", "800"][..],
+            &["window", "1a", "close", "left"][..],
+            &["window", "1a", "resize", "800"],
             &["window", "1a", "resize", "0x600"],
             &["window", "1a", "resize", "800x99999"],
             &["window", "1a", "resize", "+800x600"],

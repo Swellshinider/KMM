@@ -5,7 +5,7 @@ use std::{
 
 use serde::Serialize;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT},
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, HWND, LPARAM, RECT},
     Graphics::{
         Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::{
@@ -20,12 +20,14 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::{
             EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-            GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_MINIMIZE,
-            SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
-            SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
+            GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+            IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
+            PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
+            WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -512,7 +514,56 @@ fn wait_for<T>(
     }
 }
 
-/// Minimize, maximize, restore, or resize (visible frame, physical pixels) through the window API.
+/// Whether the window that `pid` and `thread` owned no longer exists or is invisible. A hung
+/// window does not count as hidden, since Windows may swap it for a ghost. `eligible` is not
+/// used: it also rejects cloaked or restyled windows that are still open.
+fn is_gone(hwnd: HWND, pid: u32, thread: u32) -> bool {
+    let mut owner = 0;
+    // SAFETY: read-only queries that accept stale handles; the output pointer is valid.
+    unsafe {
+        IsWindow(hwnd) == 0
+            || GetWindowThreadProcessId(hwnd, &mut owner) != thread
+            || owner != pid
+            || (IsWindowVisible(hwnd) == 0 && IsHungAppWindow(hwnd) == 0)
+    }
+}
+
+/// Posts one `WM_CLOSE`, like clicking the X, and confirms the window is gone. The request is
+/// never repeated or forced, and any dialog it raises is left for the user to answer.
+fn close_window(target: &WindowTarget, cancel: &CancelFlag) -> Result<WindowState, String> {
+    if cancel.is_cancelled() {
+        return Err("Window operation cancelled".into());
+    }
+    target.verify()?;
+    let hwnd = target.hwnd as HWND;
+    // SAFETY: read-only query of the just-verified window.
+    if unsafe { IsWindowEnabled(hwnd) } == 0 {
+        return Err("Window is blocked by an open dialog; answer it first".into());
+    }
+    // SAFETY: WM_CLOSE carries no pointers; posting does not block on the target.
+    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+        // SAFETY: reads this thread's error code, set by the failed call above.
+        if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+            return Err("Cannot ask the selected window to close".into());
+        }
+        let hint = if crate::session::is_elevated() {
+            ""
+        } else {
+            "; for an administrator window, use 'kmm session start'"
+        };
+        return Err(format!("Windows denied the close request{hint}"));
+    }
+    let Identity { pid, thread, .. } = target.identity;
+    wait_for(
+        cancel,
+        "Window stayed open (it may be asking to save changes; check it before trying again): \
+         it did not close",
+        || Ok(is_gone(hwnd, pid, thread).then_some(WindowState::Closed)),
+    )
+}
+
+/// Minimize, maximize, restore, resize (visible frame, physical pixels), or close through the
+/// window API.
 pub(crate) fn apply_window_op(
     target: &WindowTarget,
     op: crate::window_ops::WindowOp,
@@ -520,6 +571,10 @@ pub(crate) fn apply_window_op(
     cancel: &CancelFlag,
 ) -> Result<WindowState, String> {
     use crate::window_ops::WindowOp;
+    // Closing needs no geometry, and a closed window can no longer report a state.
+    if op == WindowOp::Close {
+        return close_window(target, cancel);
+    }
     let before = window_state(target)?;
     if cancel.is_cancelled() {
         return Err("Window operation cancelled".into());
@@ -575,6 +630,7 @@ pub(crate) fn apply_window_op(
             window_state(target)
         }
         WindowOp::Snap | WindowOp::Unsnap => Err("snap and unsnap are driven by the runner".into()),
+        WindowOp::Close => Err("close returns before the window state is read".into()),
     }
 }
 
