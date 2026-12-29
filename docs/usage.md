@@ -57,12 +57,14 @@ kmm click 120,80 --app 1a04f2 --map 800x600:800x600+400,200
 
 ```sh
 kmm monitors
-kmm apps [monitor_id]     # alias: windows
+kmm apps [monitor_id] [--find <text>]     # alias: windows
 kmm cursor [--monitor <id> | --app <id> | --abs]
 ```
 
 - `kmm monitors` sorts monitors deterministically (primary = `1`, then by `(x, y)`) and prints `Id|Name|Resolution|Refresh Rate`.
 - `kmm apps <monitor_id>` prints `Id|Name|Position(px)|Size(px)|State`, in physical pixels, with `Position` relative to that monitor (minimized windows show `minimized` instead of raw off-screen coordinates). Omitting `<monitor_id>` lists all monitors with a `Monitor` column.
+- `--find <text>` keeps the windows whose `Name` contains the text, ignoring case, including accented letters (`É` matches `é`, but `e` does not). It searches the full title; printed names are cut at 300 UTF-16 units. An untitled window is searched by its application name.
+- Every match is listed and none is selected or acted on: pick the `Id` yourself. No match prints only the header (or `[]` with `--json`) and exits with code 0.
 - `State` is `normal`, `minimized`, `maximized`, or a docked slot: `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`. Windows has no "is snapped" flag, so docked slots are inferred when the visible frame matches that half/quarter of the monitor work area (within 6 px); a window placed by hand exactly on a slot reads as docked. `--json` exposes the same value as `state`.
 - `Id` is the window's lowercase hex `HWND` (e.g. `1a04f2`). Commands also accept `0x1A04F2`.
 

@@ -82,6 +82,60 @@ fn bounds_must_lie_wholly_inside_one_monitor_at_any_origin() {
 }
 
 #[test]
+fn apps_filters_keep_every_match_in_order() {
+    let windows = [
+        (1, "Relatório de AÇÃO - Editor"),
+        (2, "relatório de ação (2)"),
+        (1, "Calculator"),
+    ];
+    let matches = |monitor: Option<u32>, find: Option<&str>| {
+        windows
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, name))| listed(*id, name, monitor, find))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(matches(None, Some("Ação")), [0, 1]);
+    assert_eq!(matches(Some(2), Some("ação")), [1]);
+    assert_eq!(matches(Some(1), None), [0, 2]);
+    assert_eq!(matches(None, None), [0, 1, 2]);
+    assert!(matches(None, Some("missing")).is_empty());
+    assert!(matches(Some(2), Some("calc")).is_empty());
+}
+
+#[test]
+fn full_title_reaches_past_the_listed_name_limit() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+
+    let expected = format!("{}unique ending", "x".repeat(400));
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (class, title) = (wide("STATIC"), wide(&expected));
+    // SAFETY: both strings are NUL-terminated and outlive the call; the window is never shown.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let read = full_title(hwnd);
+    // SAFETY: the window was created above on this thread and is destroyed once.
+    unsafe { DestroyWindow(hwnd) };
+    assert_eq!(read, expected);
+}
+
+#[test]
 fn denied_activation_times_out_and_cancellation_stops_polling() {
     let mut calls = 0;
     let result = wait_for_activation(

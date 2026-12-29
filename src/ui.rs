@@ -5,8 +5,12 @@
 use serde::Serialize;
 
 use crate::{
-    backend::PlatformBackend, cancel::CancelFlag, motion::Rect, output::sanitize_cell,
-    runner::ResolvedRect, view::CoordMap,
+    backend::PlatformBackend,
+    cancel::CancelFlag,
+    motion::Rect,
+    output::{name_contains, sanitize_cell},
+    runner::ResolvedRect,
+    view::CoordMap,
 };
 
 const MAX_ROWS: usize = 100;
@@ -67,8 +71,6 @@ fn role(control_type: i32, all: bool) -> Option<&'static str> {
 }
 
 fn list(elements: &[UiElement], window: &ResolvedRect, find: Option<&str>, all: bool) -> UiListing {
-    // The needle is sanitized like the names, so text copied from a listing matches.
-    let needle = find.map(|text| sanitize_cell(text).to_lowercase());
     let map = CoordMap::view(window.width, window.height);
     let mut items: Vec<UiItem> = elements
         .iter()
@@ -77,9 +79,7 @@ fn list(elements: &[UiElement], window: &ResolvedRect, find: Option<&str>, all: 
             let role = role(e.control_type, all)?;
             let name = sanitize_cell(&e.name);
             if role == "text" && name.is_empty()
-                || needle
-                    .as_ref()
-                    .is_some_and(|needle| !name.to_lowercase().contains(needle))
+                || find.is_some_and(|text| !name_contains(&name, text))
             {
                 return None;
             }

@@ -11,10 +11,13 @@ Commands print short text. Screenshots print a file path: open that image to see
 
 ```
 kmm monitors            # Id|Name|Resolution|Refresh Rate
+kmm apps --find notepad # Id|Monitor|Name|Position(px)|Size(px)|State
 kmm apps 1              # windows on monitor 1: Id|Name|Position(px)|Size(px)|State
 kmm focus 1a04f2        # restore and bring to front; do this before input
 kmm screenshot 1a04f2   # or: --monitor 1    -> OK <path> WxH
 ```
+
+Know part of the title? Use `--find <text>` (ignores case) instead of listing everything. If several rows match, choose the id yourself.
 
 Prefer the window (`--app <id>`) over the monitor: smaller image, and it still works if the window moves.
 
