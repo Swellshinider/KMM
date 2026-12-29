@@ -6,7 +6,7 @@
 
 - Runs with per-monitor DPI awareness (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`).
 - `kmm monitors` enumerates displays via `EnumDisplayMonitors`, `GetMonitorInfoW`, `GetDpiForMonitor`, and `EnumDisplaySettingsW` (`dmDisplayFrequency` for refresh rate in Hz). Monitors are sorted deterministically with the primary display as `1`, followed by `(bounds.x, bounds.y)`.
-- `kmm apps [monitor_id]` enumerates eligible visible top-level windows (`IsWindow`, `IsWindowVisible`, `GA_ROOT`, non-`WS_EX_TOOLWINDOW`, non-cloaked via `DWMWA_CLOAKED`), computes monitor-relative positions (`rel_x`, `rel_y`), and prints each window's lowercase hex `HWND` as `Id`.
+- `kmm apps [monitor_id]` enumerates eligible visible top-level windows (`IsWindow`, `IsWindowVisible`, `GA_ROOT`, non-`WS_EX_TOOLWINDOW`, non-cloaked via `DWMWA_CLOAKED`), computes monitor-relative positions (`rel_x`, `rel_y`), and prints each window's lowercase hex `HWND` as `Id`. `--find` matches against the full title (the application name for an untitled window); printed names are limited to 300 UTF-16 units.
 
 ## Focus Verification
 

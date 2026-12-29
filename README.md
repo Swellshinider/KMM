@@ -28,6 +28,7 @@ cargo install --path . --locked
 
 ```sh
 kmm apps                              # list windows and their ids
+kmm apps --find notepad               # only windows with this in the title
 kmm ui 1a04f2 --find save             # button|Save|612,344
 kmm focus 1a04f2
 kmm click 612,344 --app 1a04f2

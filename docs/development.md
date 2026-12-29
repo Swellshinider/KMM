@@ -46,7 +46,8 @@ window (for example, a scratch PowerShell WinForms window that logs mouse/keyboa
 events — never a personal application):
 
 1. `kmm monitors` and `kmm monitors --verbose` (verify resolutions, refresh rates, origins).
-2. `kmm apps 1` (verify stable hex HWND IDs and monitor-relative positions).
+2. `kmm apps 1` (verify stable hex HWND IDs and monitor-relative positions) and
+   `kmm apps --find <text>` (verify that only windows with that text in the title are listed).
 3. `kmm focus <id>` (verify restoration and foreground activation of the disposable window).
 4. `kmm screenshot <id> -o target/tmp/win.png` and `kmm screenshot --monitor 1 -o target/tmp/mon.png`
    (verify valid PNGs, long edge at most 1280 px, readable small text). Click a control at
