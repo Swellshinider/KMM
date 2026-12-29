@@ -12,6 +12,8 @@ pub(crate) const MAX_WAIT_MS: u64 = 60_000;
 pub(crate) const MIN_MOVE_DURATION_MS: u64 = 100;
 pub(crate) const MAX_MOVE_DURATION_MS: u64 = 5_000;
 pub(crate) const MAX_WINDOW_EDGE_PX: u32 = 32_767;
+pub(crate) const DEFAULT_TEXT_LINES: u32 = 50;
+pub(crate) const MAX_TEXT_LINES: u32 = 1_000;
 
 /// Normalizes and validates a hexadecimal window handle (e.g. `1a04f2` or `0x1A04F2` -> `1a04f2`).
 pub(crate) fn normalize_app_id(raw: &str) -> Result<String, String> {
@@ -207,6 +209,10 @@ pub(crate) enum ActionSpec {
         #[serde(default)]
         all: bool,
     },
+    Text {
+        value: String,
+        lines: Option<u32>,
+    },
 }
 
 impl ActionSpec {
@@ -227,6 +233,7 @@ impl ActionSpec {
             Self::Wait { .. } => "wait",
             Self::Screenshot { .. } => "screenshot",
             Self::Ui { .. } => "ui",
+            Self::Text { .. } => "text",
         }
     }
 
@@ -246,7 +253,8 @@ impl ActionSpec {
             | Self::Key { .. }
             | Self::Wait { .. }
             | Self::Screenshot { .. }
-            | Self::Ui { .. } => None,
+            | Self::Ui { .. }
+            | Self::Text { .. } => None,
         }
     }
 
@@ -403,6 +411,14 @@ fn validate_file(file: &AutomationFile) -> Result<(), String> {
             match action {
                 ActionSpec::Focus { value } | ActionSpec::Ui { value, .. } => {
                     normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
+                }
+                ActionSpec::Text { value, lines } => {
+                    normalize_app_id(value).map_err(|e| format!("{ctx}: {e}"))?;
+                    if lines.is_some_and(|n| !(1..=MAX_TEXT_LINES).contains(&n)) {
+                        return Err(format!(
+                            "{ctx}: lines must be between 1 and {MAX_TEXT_LINES}"
+                        ));
+                    }
                 }
                 ActionSpec::Window {
                     value,
@@ -628,6 +644,9 @@ mod tests {
             r#"{ "automations": [{ "actions": [{ "type": "focus", "value": "not-hex" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "ui", "value": "not-hex" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "scroll-down", "value": 0 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "text", "value": "zz" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "text", "value": "1a", "lines": 0 }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "text", "value": "1a", "lines": 1001 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "scroll-down", "value": 101 }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "type", "value": "line1\nline2" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "key", "value": "ctrl+nope" }] }] }"#,

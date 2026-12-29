@@ -114,6 +114,13 @@ pub(crate) struct WindowTarget {
     identity: Identity,
 }
 
+impl WindowTarget {
+    /// Window class name, read when the window was resolved.
+    pub(crate) fn class(&self) -> &str {
+        &self.identity.class
+    }
+}
+
 pub(crate) fn format_hwnd(hwnd: usize) -> String {
     format!("{hwnd:x}")
 }

@@ -1,9 +1,10 @@
 <h1 align="center">Kernel Mouse Move (kmm)</h1>
 
 A standalone CLI that lets AI agents and users see and control the desktop:
-list monitors and windows, read controls as text, take reduced screenshots,
-click, drag, scroll, type, manage windows, and run JSON batches. No server or
-daemon, and compact output to save tokens.
+list monitors and windows, read controls and terminal output as text, take
+reduced screenshots, click, drag, scroll, type, manage windows, and run JSON
+batches. No server or daemon (only an optional, temporary administrator session),
+and compact output to save tokens.
 
 Windows 10 1903+ is the supported platform. macOS and Linux/X11 are experimental,
 with basic mouse and keyboard actions only; Wayland is excluded.
@@ -34,6 +35,9 @@ kmm type "Hello, World!"
 kmm key ctrl+s
 kmm screenshot 1a04f2 -o window.png
 kmm run automation.json               # several steps in one call
+kmm text 70a40                        # last lines of a terminal
+kmm session start                     # one UAC prompt, for administrator windows
+kmm --session <id> focus 70a40        # any command, elevated
 ```
 
 `Ctrl+C`, or `Ctrl+Alt+F9` on Windows, stops any input immediately.

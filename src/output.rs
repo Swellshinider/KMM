@@ -240,6 +240,20 @@ pub(crate) fn format_screenshot(
     }
 }
 
+/// Terminal text as read; split panes are told apart by a header line.
+pub(crate) fn text_block(panes: &[String]) -> String {
+    if let [only] = panes {
+        return only.clone();
+    }
+    let total = panes.len();
+    panes
+        .iter()
+        .enumerate()
+        .map(|(idx, pane)| format!("--- pane {}/{total} ---\n{pane}", idx + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// `Role|Name|At` rows; `At` is ready to pass to a click on the same window.
 pub(crate) fn ui_table(listing: &UiListing) -> String {
     let mut out = String::from("Role|Name|At");
@@ -502,7 +516,7 @@ pub(crate) fn format_step(trace: &StepTrace, mode: OutputMode) -> Result<String,
 }
 
 /// Formats a finished or failed batch. Compact mode keeps only the steps an agent must read:
-/// screenshots, `ui` listings, and windows left without the foreground. A failed one
+/// screenshots, `ui` listings, terminal text, and windows left without the foreground. A failed one
 /// (`completed < total`) gets no `OK` line.
 pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<String, String> {
     let (completed, total) = (summary.completed, summary.total);
@@ -513,7 +527,7 @@ pub(crate) fn format_run(summary: &RunSummary, mode: OutputMode) -> Result<Strin
                 .steps
                 .iter()
                 .filter(|step| {
-                    matches!(step.action.as_str(), "screenshot" | "ui")
+                    matches!(step.action.as_str(), "screenshot" | "ui" | "text")
                         || step.compact.ends_with(NOT_FOREGROUND)
                 })
                 .map(|step| step.compact.clone())
@@ -551,6 +565,15 @@ mod tests {
     fn sanitizes_table_cells() {
         assert_eq!(sanitize_cell("A | B\nC\tD\u{1b}E"), "A / B C D E");
         assert_eq!(sanitize_cell("A\u{2028}B\u{202e}C\u{2066}D"), "A B C D");
+    }
+
+    #[test]
+    fn split_panes_get_headers_and_one_pane_does_not() {
+        assert_eq!(text_block(&["a\nb".into()]), "a\nb");
+        assert_eq!(
+            text_block(&["a".into(), "b".into()]),
+            "--- pane 1/2 ---\na\n--- pane 2/2 ---\nb"
+        );
     }
 
     #[test]

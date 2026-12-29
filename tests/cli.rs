@@ -341,3 +341,179 @@ fn clean_respects_filters_dry_run_policy_and_never_deletes_unrelated_files() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Ends the helper even when an assertion fails, so it never outlives the test.
+#[cfg(windows)]
+struct Session(String);
+
+#[cfg(windows)]
+impl Session {
+    fn kmm(&self) -> Command {
+        let mut command = kmm();
+        command
+            .env_remove("KMM_SESSION")
+            .args(["--session", &self.0]);
+        command
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.kmm().args(["session", "stop"]).output();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn session_runs_commands_in_its_helper_until_stopped() {
+    use std::time::{Duration, Instant};
+
+    let start = kmm()
+        .args(["session", "start", "--no-elevate"])
+        .env_remove("KMM_SESSION")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&start.stdout);
+    let id = stdout.trim().strip_prefix("OK session ");
+    let session = Session(
+        id.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&start.stderr)))
+            .to_string(),
+    );
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+
+    let waited = session.kmm().args(["wait", "10"]).output().unwrap();
+    assert!(waited.status.success());
+    assert_eq!(text(&waited.stdout), "OK waited 10ms");
+
+    // The variable works like the flag and does not make the helper's child call back.
+    let by_env = kmm()
+        .env("KMM_SESSION", &session.0)
+        .args(["wait", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(text(&by_env.stdout), "OK waited 1ms");
+
+    // Errors and exit codes of the child come back unchanged.
+    let missing = session.kmm().args(["text", "fffffffe"]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(text(&missing.stderr).starts_with("ERR: "));
+
+    // Only `run -` reads stdin: any other command must not wait for it to close.
+    let mut open_stdin = session
+        .kmm()
+        .args(["wait", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let held = open_stdin.stdin.take();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while open_stdin.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the command waited for stdin");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(held);
+
+    let batch = r#"{"automations":[{"actions":[{"type":"wait","value":1}]}]}"#;
+    let mut piped = session
+        .kmm()
+        .args(["run", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(batch.as_bytes())
+        .unwrap();
+    let piped = piped.wait_with_output().unwrap();
+    assert_eq!(text(&piped.stdout), "OK 1/1 actions");
+
+    // Relative paths and KMM_* settings are the caller's, not the helper's.
+    let dir = temp_test_dir("session");
+    fs::write(dir.join("batch.json"), batch).unwrap();
+    let from_file = session
+        .kmm()
+        .current_dir(&dir)
+        .args(["run", "batch.json"])
+        .output()
+        .unwrap();
+    assert_eq!(text(&from_file.stdout), "OK 1/1 actions");
+    let config = session
+        .kmm()
+        .env("KMM_SCREENSHOT_DIR", dir.join("mine"))
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert!(text(&config.stdout).contains("mine|env"), "{config:?}");
+
+    // The executable the helper runs cannot be swapped while the session is open.
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_kmm"));
+    let moved = exe.with_extension("moved");
+    let renamed = fs::rename(&exe, &moved);
+    if renamed.is_ok() {
+        fs::rename(&moved, &exe).unwrap();
+    }
+    assert!(renamed.is_err(), "kmm.exe was renamed during a session");
+
+    let (tag, rest) = session.0.split_once('.').unwrap();
+    let (pid, _) = rest.split_once('.').unwrap();
+    let empty = kmm().args(["--session", "", "wait", "1"]).output().unwrap();
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(text(&empty.stderr).contains("--session needs an id"));
+    let other_helper = format!("{tag}.1.0000");
+    let stranger = kmm()
+        .args(["--session", &other_helper, "wait", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        text(&stranger.stderr).contains("No kmm session"),
+        "{stranger:?}"
+    );
+
+    // A process without the secret that connects and stays silent delays others only briefly.
+    let silent = loop {
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!(r"\\.\pipe\kmm-{tag}"));
+        match opened {
+            Ok(pipe) => break pipe,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let started = Instant::now();
+    let unblocked = session.kmm().args(["wait", "1"]).output().unwrap();
+    assert_eq!(text(&unblocked.stdout), "OK waited 1ms");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    drop(silent);
+
+    let wrong = format!("{tag}.{pid}.0000");
+    let refused = kmm()
+        .args(["--session", &wrong, "wait", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("Unknown session id"));
+
+    // A client that goes away cancels its command and leaves the session usable.
+    let mut abandoned = session.kmm().args(["wait", "60000"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    abandoned.kill().unwrap();
+    abandoned.wait().unwrap();
+    let started = Instant::now();
+    let after = session.kmm().args(["wait", "1"]).output().unwrap();
+    assert_eq!(text(&after.stdout), "OK waited 1ms");
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let stopped = session.kmm().args(["session", "stop"]).output().unwrap();
+    assert_eq!(text(&stopped.stdout), "OK session stopped");
+    std::thread::sleep(Duration::from_millis(500));
+    let gone = session.kmm().args(["wait", "1"]).output().unwrap();
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(text(&gone.stderr).contains("No kmm session"), "{gone:?}");
+    let _ = fs::remove_dir_all(dir);
+}
