@@ -136,6 +136,45 @@ fn full_title_reaches_past_the_listed_name_limit() {
 }
 
 #[test]
+fn a_window_is_gone_once_hidden_or_destroyed() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_HIDE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+    };
+
+    let class = "STATIC\0".encode_utf16().collect::<Vec<u16>>();
+    // SAFETY: the class name is NUL-terminated; the tiny window is off-screen and never activated.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -32000,
+            -32000,
+            1,
+            1,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    // SAFETY: plain query of the calling thread.
+    let (pid, thread) = (std::process::id(), unsafe { GetCurrentThreadId() });
+    let shown = is_gone(hwnd, pid, thread);
+    let reused = is_gone(hwnd, pid.wrapping_add(1), thread);
+    // SAFETY: the window was created above on this thread.
+    unsafe { ShowWindow(hwnd, SW_HIDE) };
+    let hidden = is_gone(hwnd, pid, thread);
+    // SAFETY: the window was created above on this thread and is destroyed once.
+    unsafe { DestroyWindow(hwnd) };
+    assert!(!shown);
+    assert!(reused && hidden);
+    assert!(is_gone(hwnd, pid, thread));
+}
+
+#[test]
 fn denied_activation_times_out_and_cancellation_stops_polling() {
     let mut calls = 0;
     let result = wait_for_activation(

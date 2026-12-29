@@ -75,9 +75,12 @@ kmm window <app_id> minimize | maximize | restore
 kmm window <app_id> resize <WIDTHxHEIGHT>
 kmm window <app_id> snap <left|right|top-left|top-right|bottom-left|bottom-right>
 kmm window <app_id> unsnap
+kmm window <app_id> close
 ```
 
 Each command prints `OK window <id> <state>` with the state read back after the change, and fails if the window does not reach it (2 seconds for the window API, 5 seconds after a `snap`/`unsnap` key).
+
+- `close` asks the window to close, like clicking its X, without focusing it or sending input. It prints `OK window <id> closed` only after the window no longer exists or is invisible (an app that hides to the tray counts). If the window is still open after 2 seconds, for example because it asks to save changes, the command prints `ERR:` and exits with code 1, leaving the window and any dialog as they are. A window already blocked by a dialog is refused without a request. KMM sends the request once, never answers dialogs, and never kills the process. Administrator windows need a session.
 
 - `minimize`, `maximize`, and `restore` use the window API. `restore` leaves a normal or docked window unchanged; use `unsnap` for docked windows.
 - `resize` sets the **visible frame** in physical pixels (the `Size` shown by `kmm apps`). It refuses minimized or maximized windows, and fails if the app enforces a different size (minimum or fixed size).
@@ -205,7 +208,7 @@ kmm run - [--delay <ms>] [--mode <human|instant>]   # read JSON from stdin (alia
 }
 ```
 
-`window` actions take `"value"` (window id) and `"op"` (`minimize`, `maximize`, `restore`, `resize`, `snap`, `unsnap`); `resize` requires `"size": [width, height]`, `snap` requires `"slot"`, and other ops accept neither. Because the example snaps the window it just focused, coordinates after it must come from a screenshot taken after the snap.
+`window` actions take `"value"` (window id) and `"op"` (`minimize`, `maximize`, `restore`, `resize`, `snap`, `unsnap`, `close`); `resize` requires `"size": [width, height]`, `snap` requires `"slot"`, and other ops accept neither. Because the example snaps the window it just focused, coordinates after it must come from a screenshot taken after the snap.
 
 `ui` actions take `"value"` (window id) and optionally `"find"` and `"all": true`. Their coordinates are always default-screenshot pixels, even in a block with `map`.
 

@@ -17,7 +17,7 @@ pub(crate) trait PlatformBackend {
     fn focus_app(&self, id: &str, cancel: &CancelFlag) -> Result<String, String>;
     fn window_state(&self, id: &str) -> Result<WindowState, String>;
     fn is_foreground(&self, id: &str) -> Result<bool, String>;
-    /// Minimize, maximize, restore, or resize; returns the settled state.
+    /// Minimize, maximize, restore, resize, or close; returns the settled state.
     fn window_op(
         &self,
         id: &str,

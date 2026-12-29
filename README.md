@@ -35,6 +35,7 @@ kmm click 612,344 --app 1a04f2
 kmm type "Hello, World!"
 kmm key ctrl+s
 kmm screenshot 1a04f2 -o window.png
+kmm window 1a04f2 close               # like clicking its X; never forced
 kmm run automation.json               # several steps in one call
 kmm text 70a40                        # last lines of a terminal
 kmm session start                     # one UAC prompt, for administrator windows

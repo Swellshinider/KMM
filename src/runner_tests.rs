@@ -23,6 +23,8 @@ struct FakeBackend {
     foreground_misses: std::sync::Mutex<u32>,
     /// When set, the window is one pixel further right each time it is resolved.
     drift: std::sync::Mutex<Option<i32>>,
+    /// When set, `close` fails as if the window stayed open.
+    close_refused: std::sync::Mutex<bool>,
 }
 
 impl FakeBackend {
@@ -69,6 +71,7 @@ impl FakeBackend {
             focus_budget: std::sync::Mutex::new(None),
             foreground_misses: std::sync::Mutex::new(0),
             drift: std::sync::Mutex::new(None),
+            close_refused: std::sync::Mutex::new(false),
         }
     }
 
@@ -155,6 +158,13 @@ impl PlatformBackend for FakeBackend {
     ) -> Result<WindowState, String> {
         self.window_state(id)?;
         self.window_ops.lock().unwrap().push((op, size));
+        if op == WindowOp::Close {
+            return if *self.close_refused.lock().unwrap() {
+                Err("Window stayed open".into())
+            } else {
+                Ok(WindowState::Closed)
+            };
+        }
         let result = match op {
             WindowOp::Minimize => WindowState::Minimized,
             WindowOp::Maximize => WindowState::Maximized,
@@ -582,6 +592,57 @@ fn api_window_ops_pass_through_the_backend() {
             (WindowOp::Minimize, None)
         ]
     );
+}
+
+#[test]
+fn close_reports_closed_after_one_request_without_focus_or_input() {
+    let (mut runner, state) = setup();
+    let trace = window_action(&mut runner, WindowOp::Close, None, None).unwrap();
+    assert_eq!(trace.compact, "OK window 1a04f2 closed");
+    assert!(
+        trace.verbose.contains("close -> closed"),
+        "{}",
+        trace.verbose
+    );
+    assert_eq!(
+        runner.backend.window_ops.lock().unwrap().as_slice(),
+        &[(WindowOp::Close, None)]
+    );
+    assert!(runner.backend.focused.lock().unwrap().is_empty());
+    assert!(state.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn a_window_that_stays_open_fails_the_batch_without_a_second_request() {
+    let (mut runner, state) = setup();
+    *runner.backend.close_refused.lock().unwrap() = true;
+    let json = r#"{ "automations": [{ "actions": [
+        { "type": "window", "value": "1a04f2", "op": "close" },
+        { "type": "type", "value": "never-sent" }
+    ] }] }"#;
+    let err = run_json(&mut runner, &Target::DefaultPrimary, json).unwrap_err();
+    assert!(
+        err.message.starts_with("step 1/2 (window):"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        runner.backend.window_ops.lock().unwrap().as_slice(),
+        &[(WindowOp::Close, None)]
+    );
+    assert!(state.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn closing_an_unknown_window_sends_no_request() {
+    let (mut runner, state) = setup();
+    let json = r#"{ "automations": [{ "actions": [
+        { "type": "window", "value": "ffff", "op": "close" }
+    ] }] }"#;
+    let err = run_json(&mut runner, &Target::DefaultPrimary, json).unwrap_err();
+    assert!(err.message.contains("not found"), "{}", err.message);
+    assert!(runner.backend.window_ops.lock().unwrap().is_empty());
+    assert!(state.lock().unwrap().events.is_empty());
 }
 
 #[test]

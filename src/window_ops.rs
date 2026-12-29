@@ -28,6 +28,8 @@ pub(crate) enum WindowState {
     TopRight,
     BottomLeft,
     BottomRight,
+    /// Only the result of `close`; `classify` never returns it, so `apps` never lists it.
+    Closed,
 }
 
 impl WindowState {
@@ -42,6 +44,7 @@ impl WindowState {
             Self::TopRight => "top-right",
             Self::BottomLeft => "bottom-left",
             Self::BottomRight => "bottom-right",
+            Self::Closed => "closed",
         }
     }
 }
@@ -86,6 +89,7 @@ pub(crate) enum WindowOp {
     Resize,
     Snap,
     Unsnap,
+    Close,
 }
 
 impl WindowOp {
@@ -97,6 +101,7 @@ impl WindowOp {
             Self::Resize => "resize",
             Self::Snap => "snap",
             Self::Unsnap => "unsnap",
+            Self::Close => "close",
         }
     }
 }
@@ -168,7 +173,7 @@ fn key_edges(from: WindowState) -> &'static [(&'static str, WindowState)] {
         BottomLeft => &[("win+up", Left), ("win+right", BottomRight)],
         BottomRight => &[("win+up", Right), ("win+left", BottomLeft)],
         Maximized => &[("win+down", Normal)],
-        Minimized => &[],
+        Minimized | Closed => &[],
     }
 }
 
