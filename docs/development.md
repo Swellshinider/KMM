@@ -58,6 +58,10 @@ events — never a personal application):
    control, on a window wider than 1280 px and on a scaled monitor too, and that password contents
    never appear). Run it only on the disposable window: it reads the text of the application.
 6. `kmm window <id> restore|maximize|minimize|resize 800x600|snap <slot>|unsnap` and `kmm apps` (verify `State` after each step, and that `unsnap` restores the pre-snap size).
+   `kmm window <id> close`, on disposable windows only: one without a dialog (`OK`, gone from
+   `kmm apps`), one that shows a save dialog on close (`ERR:` after 2 s, one close event, window
+   and process still there), a second `close` while the dialog is open (refused, no new event),
+   and one that hides itself instead of closing (`OK`).
 7. `kmm run -` via stdin exercising `focus`, `move-click`, `type`, `key`, `scroll-down`,
    `hold`, and a final `screenshot` on the disposable window (verify the screenshot line before
    `OK n/n actions`, and that a failing later step still prints it before `ERR:`).
@@ -85,4 +89,5 @@ Report validation evidence separately in three classes:
 - Forced activation denial, protected capture (`WDA_EXCLUDEFROMCAPTURE`), and physical `Ctrl+Alt+F9` trigger under load.
 - Window snapping on multiple monitors, other Windows builds, and elevated windows; physical `Ctrl+C`/`Ctrl+Alt+F9` during `snap`.
 - Elevated sessions: verified on Windows 11 build 26200 (UAC approval, `focus`, `type`, `key`, `text` against an administrator Windows Terminal, `stop`). While it was open, renaming `kmm.exe` and a wrong secret were refused. Not verified: a declined prompt, approval with a separate administrator account, and the `Ctrl+Alt+F9` key-state fallback of a non-session command while an elevated window has the foreground.
+- `window close` on real windows, including save dialogs and elevated windows.
 - Three or more monitors, mixed DPI scales beyond the primary/secondary test layouts, and macOS/Linux real-desktop input.

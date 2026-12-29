@@ -91,7 +91,8 @@ Do not batch past a step whose result you need to see.
 
 ## Input
 
-- Also: `double-click`, `drag x1,y1 x2,y2`, `scroll-down 3` (at the cursor), `hold ms`, `key ctrl+s`, `--right`, `kmm window <id> maximize|minimize|restore|snap left|unsnap`.
+- Also: `double-click`, `drag x1,y1 x2,y2`, `scroll-down 3` (at the cursor), `hold ms`, `key ctrl+s`, `--right`, `kmm window <id> maximize|minimize|restore|snap left|unsnap|close`.
+- If `window <id> close` fails, look at the window (it may be asking to save). Do not repeat the command, and ask the user before discarding changes.
 - `type` rejects newlines and tabs; use `key enter` / `key tab`.
 - The default mode is `instant`. Use `--mode human` only if the user asks for human-like movement and typing.
 

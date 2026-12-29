@@ -625,13 +625,14 @@ mod tests {
             { "type": "window", "value": "1a", "op": "restore" },
             { "type": "window", "value": "1a", "op": "resize", "size": [800, 600] },
             { "type": "window", "value": "1a", "op": "snap", "slot": "bottom-right" },
-            { "type": "window", "value": "1a", "op": "unsnap" }
+            { "type": "window", "value": "1a", "op": "unsnap" },
+            { "type": "window", "value": "1a", "op": "close" }
         ] }] }"#;
         assert_eq!(
             parse_and_validate(json).unwrap().automations[0]
                 .actions
                 .len(),
-            6
+            7
         );
     }
 
@@ -673,6 +674,8 @@ mod tests {
             r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "snap", "slot": "middle" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "minimize", "slot": "left" }] }] }"#,
             r#"{ "automations": [{ "actions": [{ "type": "window", "value": "zz", "op": "unsnap" }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "close", "size": [800, 600] }] }] }"#,
+            r#"{ "automations": [{ "actions": [{ "type": "window", "value": "1a", "op": "close", "slot": "left" }] }] }"#,
         ] {
             assert!(parse_and_validate(bad).is_err(), "{bad} should fail");
         }

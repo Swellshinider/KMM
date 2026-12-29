@@ -13,7 +13,7 @@ an opt-in session that the user approves once.
 ## Scope
 
 - **Discovery**: `kmm monitors`, `kmm apps [monitor_id] [--find <text>]` (alias `windows`; `--find` lists the windows whose full title contains the text, ignoring case, and acts on none), `kmm cursor`.
-- **Window state (Windows)**: `kmm window <app_id> minimize|maximize|restore|resize <WxH>|snap <slot>|unsnap` and the JSON `window` action; `kmm apps` reports `State` (`normal`, `minimized`, `maximized`, or a docked slot).
+- **Window state (Windows)**: `kmm window <app_id> minimize|maximize|restore|resize <WxH>|snap <slot>|unsnap|close` and the JSON `window` action; `kmm apps` reports `State` (`normal`, `minimized`, `maximized`, or a docked slot).
 - **Window & Capture (Windows)**: `kmm focus <app_id>`, `kmm screenshot <app_id> [-o <path>]`, `kmm screenshot --monitor <id> [-o <path>]` (reduced by default to a long edge of at most 1280 px and 1568 visual tokens; optional `--crop`, `--max-size`, `--full` for 1:1 native, and `--no-cleanup`; omitting `-o` stores in KMM's managed temp directory with opportunistic auto-prune).
 - **Window as text (Windows)**: `kmm ui <app_id> [--find <text>] [--all]` and the JSON `ui` action list controls as `Role|Name|At` through UI Automation, with `At` in click coordinates (at most 100 rows, names cut at 60 characters).
 - **Terminal output (Windows)**: `kmm text <app_id> [--lines N]` and the JSON `text` action print the last lines (default 50, at most 1000 per pane) of a Windows Terminal or classic console window.
@@ -39,5 +39,6 @@ an opt-in session that the user approves once.
 - Relative coordinates are pixels of the target's default screenshot. Its size is a pure function of the target size, so no state is kept; non-default captures print the target and `--map` to pass back. Window and monitor geometry (`apps`, `monitors`, `window resize`) stays in physical pixels.
 - `text` is read-only and reads terminal windows only, so field values of other applications stay unread.
 - `ui` is read-only and reads element names only, never field values; it never invokes, focuses, or sets anything through UI Automation. It fails after 10 s without an answer instead of retrying.
+- `window close` is a request, like clicking the X: it is never forced or re-sent, dialogs are never answered, and no process is killed.
 - Scroll uses wheel steps (`1..=100`).
 - Preserve Windows privilege boundaries, `Ctrl+C` and `Ctrl+Alt+F9` cancellation, defensive button/modifier release, and no automatic retry of uncertain actions. The only bounded retry is the idempotent foreground request before each `snap`/`unsnap` key (5 attempts); input is never re-sent.
